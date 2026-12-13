@@ -14,5 +14,7 @@ int vm_map_if_absent(uint64_t *pml4, uint64_t va, uint64_t pa, uint64_t flags);
 uint64_t *vm_clone_as(uint64_t *src);
 int vm_cow_handle(uint64_t *cr3, uint64_t va);
 void vm_map_kernel_shared(uint64_t va, uint64_t pa, uint64_t flags);
+int vm_user_range_ok(uint64_t cr3, uint64_t addr, uint64_t size);
+int vm_user_fixup_write(uint64_t cr3, uint64_t va);
 #endif
 void vm_sanitize_boot_cr3(void);

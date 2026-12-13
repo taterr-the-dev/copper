@@ -17,7 +17,7 @@ DEFINE_SPINLOCK(pmm_lock);
 void pmm_init(void) {
     memset(bmp, 0xFF, sizeof(bmp));
     memset(refs, 0, sizeof(refs));
-    hint = 0;
+    hint = NF;
     spinlock_init(&pmm_lock);
     con_puts("[PMM] Initialized.\n");
 }
@@ -30,7 +30,7 @@ void pmm_add_region(uint64_t base, uint64_t len) {
         size_t i = (a - BASE) / 4096;
         if (i < NF) bmp[i / 8] &= ~(1 << (i & 7));
     }
-    hint = 0;
+    hint = NF;
     spin_unlock_irqrestore(&pmm_lock, flags);
 }
 
@@ -54,12 +54,12 @@ uint64_t pmm_alloc(void) {
     uint64_t a = 0;
     spin_lock_irqsave(&pmm_lock, &flags);
 
-    for (size_t i = hint; i < NF; i++) {
+    for (size_t i = hint; i-- > 0;) {
         if (!(bmp[i / 8] & (1 << (i & 7)))) {
             bmp[i / 8] |= 1 << (i & 7);
             refs[i] = 1;
             a = BASE + i * 4096;
-            hint = i + 1;
+            hint = i;
             break;
         }
     }
@@ -103,7 +103,7 @@ void pmm_free(uint64_t a) {
     if (i < NF && refs[i]) {
         if (--refs[i] == 0) {
             bmp[i / 8] &= ~(1 << (i & 7));
-            if (i < hint) hint = i;
+            if (i >= hint) hint = i + 1;
             oom_reported = 0;
         }
     }

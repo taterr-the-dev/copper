@@ -44,27 +44,7 @@ syscall_entry:
     cli
     mov %rax, debug_syscall_ret(%rip)
     mov %rax, (%rsp)
-    cmpb $0, force_iret(%rip)
-    jne .Liret_path
-    pop %rax
-    pop %rbx
-    pop %rcx
-    pop %rdx
-    pop %rsi
-    pop %rdi
-    pop %rbp
-    pop %r8
-    pop %r9
-    pop %r10
-    pop %r11
-    pop %r12
-    pop %r13
-    pop %r14
-    pop %r15
-    pop %r11                     /* rflags */
-    pop %rcx                     /* rip */
-    pop %rsp                     /* user rsp */
-    sysretq
+    jmp .Liret_path
 .Liret_path:
     movb $0, force_iret(%rip)
     pushq $0x23

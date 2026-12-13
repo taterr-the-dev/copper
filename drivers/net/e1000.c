@@ -14,6 +14,8 @@
 extern void netif_rx_packet(uint8_t *pkt, int len);
 extern void put_u64(uint64_t v);
 
+#define E1000_MMIO_VA 0xFFFFFF0000001000ULL
+
 static volatile void *mmio_base = NULL;
 uint8_t e1000_mac[6];
 static int e1000_active = 0;
@@ -92,11 +94,10 @@ void e1000_init() {
       if (pci_config_read32(bus, slot, 0, 0) == 0x100E8086) {
         uint32_t mmio_phys = pci_config_read32(bus, slot, 0, 0x10) & ~0xF;
         uint64_t cr3 = arch_read_cr3();
-        for (int p = 0; p < 32; p++) {
-          vm_map((uint64_t *)cr3, mmio_phys + p * 0x1000,
-                 mmio_phys + p * 0x1000, 0x03);
-        }
-        mmio_base = (volatile void *)(uint64_t)mmio_phys;
+        for (int p = 0; p < 32; p++)
+          vm_map_kernel_shared(E1000_MMIO_VA + p * 0x1000,
+                               mmio_phys + p * 0x1000, 0x03);
+        mmio_base = (volatile void *)E1000_MMIO_VA;
 
         uint16_t cmd = pci_config_read32(bus, slot, 0, 4) & 0xFFFF;
         cmd |= 0x06;
@@ -203,15 +204,6 @@ void e1000_tx(uint8_t *pkt, int len) {
   if (!e1000_active)
     return;
 
-  uint64_t cr3 = arch_read_cr3();
-  uint32_t mmio_phys = (uint32_t)(uint64_t)mmio_base;
-  for (int p = 0; p < 32; p++) {
-    extern void vm_map(uint64_t *cr3, uint64_t virt, uint64_t phys,
-                       uint64_t flags);
-    vm_map((uint64_t *)cr3, mmio_phys + p * 0x1000, mmio_phys + p * 0x1000,
-           0x03);
-  }
-
   e1000_reg_write(0x0000, 0x00001A41);
   e1000_reg_write(0x00400, 0x000400FB);
 
@@ -223,8 +215,11 @@ void e1000_tx(uint8_t *pkt, int len) {
     }
   }
 
-  while (!(tx_ring[tx_idx].status & 0x01)) {
-  }
+  int timeout = 1000000;
+  while (!(tx_ring[tx_idx].status & 0x01) && timeout-- > 0)
+    __asm__ volatile("pause");
+  if (!(tx_ring[tx_idx].status & 0x01))
+    return;
 
   memcpy(tx_buffers[tx_idx], pkt, len);
   tx_ring[tx_idx].length = len;

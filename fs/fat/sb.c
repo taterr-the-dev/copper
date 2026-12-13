@@ -130,7 +130,8 @@ int fat_init_sb(struct blkdev *dev, void **sbp, int force_type)
     uint32_t total_sectors =
         tot_sec16 ? tot_sec16 : (b[32] | (b[33] << 8) | (b[34] << 16) | ((uint32_t)b[35] << 24));
 
-    st->datasec = st->reserved + st->nfats * st->fatsz;
+    uint32_t root_secs = (st->root_ents * 32 + st->bps - 1) / st->bps;
+    st->datasec = st->reserved + st->nfats * st->fatsz + root_secs;
     uint32_t data_sectors = total_sectors - st->datasec;
     st->total_cl = data_sectors / st->spc;
 
@@ -150,7 +151,7 @@ int fat_init_sb(struct blkdev *dev, void **sbp, int force_type)
         st->root_sec = 0;
     } else {
         st->rootcl = 0;
-        st->root_sec = st->reserved;
+        st->root_sec = st->reserved + st->nfats * st->fatsz;
     }
 
     *sbp = st;

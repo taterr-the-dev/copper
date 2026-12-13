@@ -4,6 +4,7 @@
 #include <kernel/proc.h>
 #include <kernel/console.h>
 #include <kernel/syscall.h>
+#include <kernel/fd.h>
 #include <kernel/pmm.h>
 
 extern uint64_t timer_ticks;
@@ -19,14 +20,24 @@ static void pdec(char *b, int *o, uint64_t v) {
     while (i) b[(*o)++] = t[--i];
 }
 
-static struct task *find_task(int pid) {
-    if (!current) return NULL;
+static int find_task_info(int pid, char *name, size_t namesz, int *outpid) {
+    if (!current) return 0;
+    uint64_t flags;
+    int found = 0;
+    spin_lock_irqsave(&sched_lock, &flags);
     struct task *t = current;
     do {
-        if (t->pid == (uint32_t)pid) return t; 
+        if (t->pid == (uint32_t)pid) {
+            strncpy(name, t->name, namesz);
+            name[namesz - 1] = '\0';
+            if (outpid) *outpid = (int)t->pid;
+            found = 1;
+            break;
+        }
         t = t->next;
     } while (t != current);
-    return NULL;
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return found;
 }
 
 static const char *static_names[] = {"meminfo", "uptime", "version", "cpuinfo", "tasks", "mounts"};
@@ -52,11 +63,13 @@ static void gen_static(int idx, char *b, int *o) {
             pstr(b, o, "(no tasks yet)\n");
             break;
         }
+        uint64_t flags;
+        spin_lock_irqsave(&sched_lock, &flags);
         struct task *t = current;
         struct task *s = t;
         int count = 0;
         do {
-            if (count++ > 64) break;
+            if (count++ > MAX_PROCS) break;
             if (!t->next || (uint64_t)t->next < 0x100000) break;
             pdec(b, o, t->pid);
             pstr(b, o, " ");
@@ -64,6 +77,7 @@ static void gen_static(int idx, char *b, int *o) {
             pstr(b, o, "\n");
             t = t->next;
         } while (t != s);
+        spin_unlock_irqrestore(&sched_lock, flags);
         break;
     }
     case 5: {
@@ -156,15 +170,19 @@ static int proc_open(void *sb, const char *path, struct fs_file *f) {
     if (type == 3) {
         gen_static(pid, b, &o);
     } else if (type == 5) {
-        struct task *t = find_task(pid);
-        if (!t) { kfree(b); kfree(pb); return -ENOENT; }
-        pstr(b, &o, "Name:\t"); pstr(b, &o, t->name); pstr(b, &o, "\n");
+        char name[16]; int tpid = 0;
+        if (!find_task_info(pid, name, sizeof(name), &tpid)) {
+            kfree(b); kfree(pb); return -ENOENT;
+        }
+        pstr(b, &o, "Name:\t"); pstr(b, &o, name); pstr(b, &o, "\n");
         pstr(b, &o, "State:\tR (running)\n");
-        pstr(b, &o, "Pid:\t"); pdec(b, &o, t->pid); pstr(b, &o, "\n");
+        pstr(b, &o, "Pid:\t"); pdec(b, &o, tpid); pstr(b, &o, "\n");
     } else if (type == 6) {
-        struct task *t = find_task(pid);
-        if (!t) { kfree(b); kfree(pb); return -ENOENT; }
-        pstr(b, &o, t->name); pstr(b, &o, "\0");
+        char name[16];
+        if (!find_task_info(pid, name, sizeof(name), NULL)) {
+            kfree(b); kfree(pb); return -ENOENT;
+        }
+        pstr(b, &o, name); pstr(b, &o, "\0");
         o++;
     } else {
         kfree(b); kfree(pb);
@@ -209,16 +227,19 @@ static int proc_readdir(void *sb, const char *path, int idx, struct fs_dirent *o
         if (idx == 0) { strcpy(out->name, "self"); out->is_dir = 1; return 0; }
         idx--;
         
-        struct task *t = current; int count = 0;
+        uint64_t flags;
+        spin_lock_irqsave(&sched_lock, &flags);
+        struct task *t = current; int count = 0; int found = -1;
         do {
             if (count == idx) {
                 char tmp[16]; int o=0; pdec(tmp, &o, t->pid); tmp[o]=0;
                 strcpy(out->name, tmp);
-                out->is_dir = 1; return 0;
+                out->is_dir = 1; found = 0; break;
             }
             t = t->next; count++;
         } while (t != current);
-        return -1;
+        spin_unlock_irqrestore(&sched_lock, flags);
+        return found;
     }
     
     if (type == 1) {
@@ -228,10 +249,10 @@ static int proc_readdir(void *sb, const char *path, int idx, struct fs_dirent *o
     }
 
     if (type == 2) {
-        if (pid < 0 || pid >= 64) return -1;
+        if (pid < 0 || pid >= MAX_PROCS) return -1;
         char buf[128];
         int found = 0;
-        for (int i = 0; i < 64; i++) {
+        for (int i = 0; i < MAXFD; i++) {
             if (proc_get_task_fd_path(pid, i, buf, sizeof(buf)) == 0) {
                 if (found == idx) {
                     char tmp[16]; int o=0; pdec(tmp, &o, i); tmp[o]=0;

@@ -5,7 +5,7 @@ mboot1_start:
     .long 0x00010007
     .long 0xE4514FF7
     .long mboot1_start
-    .long 0x100000
+    .long 0x10000000
     .long _load_end
     .long _kernel_end
     .long _start

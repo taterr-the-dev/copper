@@ -148,7 +148,7 @@ static uint64_t copy_str_to_user(uint64_t *frames, int num_frames,
 }
 
 void close_cloexec_fds(int pid) {
-  if (pid < 0 || pid >= 64) return;
+  if (pid < 0 || pid >= MAX_PROCS) return;
   for (int i = 3; i < MAXFD; i++) {
     if (fdtables[pid][i].used && (fdtables[pid][i].flags & O_CLOEXEC)) {
       sys_closefd(i);
@@ -240,6 +240,10 @@ int execve(const char *path, char *const *argv, char *const *envp) {
 
   if (open_res < 0) {
     return exec_abort(saved_cr3, new_cr3, -ENOENT);
+  }
+  if (!vfs_check_perm(&f, 1)) {
+    vfs_close(&f);
+    return exec_abort(saved_cr3, new_cr3, -EACCES);
   }
   if (f.size > EXEC_BUF_SIZE) {
     vfs_close(&f);

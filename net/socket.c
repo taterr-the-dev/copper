@@ -21,8 +21,11 @@ struct udp_packet {
   int len;
   uint8_t data[1500];
   struct udp_packet *next;
+  int in_use;
 };
 extern struct udp_packet *net_recv_udp(uint16_t port);
+extern int net_udp_pending(uint16_t port);
+extern void net_free_udp(struct udp_packet *p);
 
 struct sockaddr_in {
   uint16_t sin_family;
@@ -168,6 +171,7 @@ int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,
         src_addr->sin_port = (pkt->src_port >> 8) | (pkt->src_port << 8);
         src_addr->sin_addr = pkt->src_ip;
       }
+      net_free_udp(pkt);
       return copy_len;
     }
     if (signal_interrupt())

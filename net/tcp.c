@@ -4,6 +4,7 @@
 #include <kernel/string.h>
 #include <kernel/types.h>
 #include <kernel/arch.h>
+#include <kernel/spinlock.h>
 
 #ifdef CONFIG_NET
 extern void netif_tx(uint8_t *pkt, int len);
@@ -24,6 +25,7 @@ struct tcp_pcb {
 };
 #define MAX_TCP 8
 static struct tcp_pcb tcps[MAX_TCP];
+static spinlock_t tcp_lock = SPINLOCK_INIT;
 static uint16_t ephemeral_port = 49152;
 static uint32_t tcp_seq_base = 0x12345678;
 
@@ -63,7 +65,14 @@ static void send_tcp(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
   int tcp_len = tcp_hdr_len + len;
   int total_len = 14 + 20 + tcp_len;
 
-  uint8_t dst_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+  uint8_t dst_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  extern int arp_resolve(uint32_t ip, uint8_t *out_mac);
+  extern uint32_t my_mask, my_gw;
+  uint32_t next_hop = dst_ip;
+  if ((dst_ip & my_mask) != (my_ip & my_mask))
+    next_hop = my_gw;
+  if (next_hop)
+    arp_resolve(next_hop, dst_mac);
 
   memcpy(pkt, dst_mac, 6);
   extern uint8_t my_mac[6];
@@ -131,7 +140,8 @@ static void send_tcp(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
   netif_tx(pkt, total_len);
 }
 
-void tcp_input(uint8_t *tcp, int len, uint32_t src_ip, uint32_t dst_ip __attribute__((unused))) {
+static void tcp_input_inner(uint8_t *tcp, int len, uint32_t src_ip,
+                            uint32_t dst_ip __attribute__((unused))) {
   if (len < 20) return;
 
   uint8_t data_off = (tcp[12] >> 4) * 4;
@@ -230,6 +240,13 @@ void tcp_input(uint8_t *tcp, int len, uint32_t src_ip, uint32_t dst_ip __attribu
   }
 }
 
+void tcp_input(uint8_t *tcp, int len, uint32_t src_ip, uint32_t dst_ip) {
+  uint64_t flags;
+  spin_lock_irqsave(&tcp_lock, &flags);
+  tcp_input_inner(tcp, len, src_ip, dst_ip);
+  spin_unlock_irqrestore(&tcp_lock, flags);
+}
+
 int tcp_listen(uint16_t port) {
   for (int i = 0; i < MAX_TCP; i++) {
     if (!tcps[i].used) {
@@ -303,36 +320,85 @@ int tcp_accept(int listen_pcb_idx) {
   }
 }
 
+int tcp_readable(int pcb_idx) {
+  if (pcb_idx < 0 || pcb_idx >= MAX_TCP)
+    return 0;
+  uint64_t flags;
+  int r;
+  spin_lock_irqsave(&tcp_lock, &flags);
+  r = tcps[pcb_idx].rx_len > 0 || tcps[pcb_idx].state == 4 ||
+      tcps[pcb_idx].state == 0;
+  spin_unlock_irqrestore(&tcp_lock, flags);
+  return r;
+}
+
+int tcp_writable(int pcb_idx) {
+  if (pcb_idx < 0 || pcb_idx >= MAX_TCP)
+    return 0;
+  uint64_t flags;
+  int r;
+  spin_lock_irqsave(&tcp_lock, &flags);
+  r = tcps[pcb_idx].used && tcps[pcb_idx].state == 3;
+  spin_unlock_irqrestore(&tcp_lock, flags);
+  return r;
+}
+
 int tcp_read(int pcb_idx, void *buf, int len) {
   extern void e1000_poll_rx(void);
-  
-  while (tcps[pcb_idx].rx_len == 0 && tcps[pcb_idx].state == 3) {
+  if (pcb_idx < 0 || pcb_idx >= MAX_TCP)
+    return -1;
+
+  for (;;) {
+    uint64_t flags;
+    spin_lock_irqsave(&tcp_lock, &flags);
+    int have = tcps[pcb_idx].rx_len;
+    int state = tcps[pcb_idx].state;
+    spin_unlock_irqrestore(&tcp_lock, flags);
+    if (have > 0 || state != 3)
+      break;
     e1000_poll_rx();
-    if (signal_interrupt()) return -4;
+    if (signal_interrupt())
+      return -4;
     yield();
   }
-  
+
+  uint64_t flags;
+  spin_lock_irqsave(&tcp_lock, &flags);
   if (tcps[pcb_idx].rx_len == 0) {
+    spin_unlock_irqrestore(&tcp_lock, flags);
     return 0;
   }
-
-	uint64_t rflags = arch_save_flags();
   int copy = tcps[pcb_idx].rx_len < len ? tcps[pcb_idx].rx_len : len;
   memcpy(buf, tcps[pcb_idx].rx_buf, copy);
-  memmove(tcps[pcb_idx].rx_buf, tcps[pcb_idx].rx_buf + copy, tcps[pcb_idx].rx_len - copy);
+  memmove(tcps[pcb_idx].rx_buf, tcps[pcb_idx].rx_buf + copy,
+          tcps[pcb_idx].rx_len - copy);
   tcps[pcb_idx].rx_len -= copy;
-	arch_restore_flags(rflags);
+  spin_unlock_irqrestore(&tcp_lock, flags);
   return copy;
 }
 
 int tcp_write(int pcb_idx, void *buf, int len) {
-  if (tcps[pcb_idx].state != 3) return -1;
-
+  if (pcb_idx < 0 || pcb_idx >= MAX_TCP)
+    return -1;
+  uint64_t flags;
+  spin_lock_irqsave(&tcp_lock, &flags);
+  if (tcps[pcb_idx].state != 3) {
+    spin_unlock_irqrestore(&tcp_lock, flags);
+    return -1;
+  }
+  uint32_t rip = tcps[pcb_idx].remote_ip;
+  uint16_t lp = tcps[pcb_idx].local_port;
+  uint16_t rp = tcps[pcb_idx].remote_port;
+  uint32_t seq = tcps[pcb_idx].seq;
+  uint32_t ack = tcps[pcb_idx].ack;
   uint16_t win = sizeof(tcps[pcb_idx].rx_buf) - tcps[pcb_idx].rx_len;
-  send_tcp(tcps[pcb_idx].remote_ip, tcps[pcb_idx].local_port,
-           tcps[pcb_idx].remote_port, tcps[pcb_idx].seq, tcps[pcb_idx].ack,
-           0x18, buf, len, win, NULL, 0);
+  spin_unlock_irqrestore(&tcp_lock, flags);
+
+  send_tcp(rip, lp, rp, seq, ack, 0x18, buf, len, win, NULL, 0);
+
+  spin_lock_irqsave(&tcp_lock, &flags);
   tcps[pcb_idx].seq += len;
+  spin_unlock_irqrestore(&tcp_lock, flags);
   return len;
 }
 

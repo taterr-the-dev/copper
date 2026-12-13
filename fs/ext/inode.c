@@ -55,7 +55,7 @@ static uint32_t alloc_data(struct ext_sb *s, uint8_t *in, uint32_t goal)
 {
     uint32_t v = ext_alloc_block_goal(s, goal);
     if (v)
-        ext_inode_add_blocks(s, in, 1);
+        ext_inode_add_blocks(s, in, (int)(s->cluster_ratio ? s->cluster_ratio : 1));
     return v;
 }
 
@@ -67,7 +67,7 @@ static uint32_t alloc_index(struct ext_sb *s, uint8_t *in)
     uint8_t *z = kmalloc(s->bs);
     if (!z) {
         ext_free_block(s, v);
-        ext_inode_add_blocks(s, in, -1);
+        ext_inode_add_blocks(s, in, -(int)(s->cluster_ratio ? s->cluster_ratio : 1));
         return 0;
     }
     ext_write_blk(s, v, z);
@@ -177,7 +177,7 @@ static int trunc_tree(struct ext_sb *s, uint8_t *in, uint32_t blk, int level, ui
         if (level == 1) {
             if (ebase >= keep) {
                 ext_free_block(s, ent);
-                ext_inode_add_blocks(s, in, -1);
+                ext_inode_add_blocks(s, in, -(int)(s->cluster_ratio ? s->cluster_ratio : 1));
                 wr32(buf + i * 4, 0);
                 changed = 1;
             } else {
@@ -199,7 +199,7 @@ static int trunc_tree(struct ext_sb *s, uint8_t *in, uint32_t blk, int level, ui
     int freed = 0;
     if (!remaining) {
         ext_free_block(s, blk);
-        ext_inode_add_blocks(s, in, -1);
+        ext_inode_add_blocks(s, in, -(int)(s->cluster_ratio ? s->cluster_ratio : 1));
         freed = 1;
     } else if (changed) {
         ext_write_blk(s, blk, buf);
@@ -219,7 +219,7 @@ int ext_free_inode_data(struct ext_sb *s, uint32_t ino, uint8_t *in, uint64_t ne
         uint32_t v = rd32(in + 40 + i * 4);
         if (v && i >= keep) {
             ext_free_block(s, v);
-            ext_inode_add_blocks(s, in, -1);
+            ext_inode_add_blocks(s, in, -(int)(s->cluster_ratio ? s->cluster_ratio : 1));
             wr32(in + 40 + i * 4, 0);
         }
     }

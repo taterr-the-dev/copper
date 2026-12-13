@@ -1,5 +1,24 @@
 #include <kernel/arch.h>
 
+uint64_t tsc_hz = 0;
+uint64_t boot_tsc = 0;
+
+static inline uint64_t arch_rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+void arch_tsc_calibrate(uint64_t elapsed_tsc, uint64_t elapsed_us) {
+    if (elapsed_us)
+        tsc_hz = (elapsed_tsc * 1000000ULL) / elapsed_us;
+}
+
+uint64_t arch_tsc_boot(void) {
+    boot_tsc = arch_rdtsc();
+    return boot_tsc;
+}
+
 void arch_cli(void) {
     __asm__ volatile("cli");
 }
@@ -55,7 +74,9 @@ uint64_t arch_rdmsr(uint32_t msr) {
 void arch_init_fpu(void) {
     uint64_t cr0, cr4;
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
-    cr0 &= ~0x04; cr0 |= 0x22; 
+    cr0 &= ~0x04;
+    cr0 |= 0x22;
+    cr0 |= (1ULL << 16);
     __asm__ volatile("mov %0, %%cr0" ::"r"(cr0));
 
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));

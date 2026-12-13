@@ -22,7 +22,10 @@ int fat12_mount(struct blkdev *dev, void **sbp)
     uint32_t total_sectors =
         tot_sec16 ? tot_sec16 : (b[32] | (b[33] << 8) | (b[34] << 16) | ((uint32_t)b[35] << 24));
 
-    uint32_t datasec = reserved + nfats * fatsz;
+    uint32_t root_ents = b[17] | (b[18] << 8);
+    uint32_t bps = b[11] | (b[12] << 8);
+    uint32_t root_secs = (root_ents * 32 + bps - 1) / bps;
+    uint32_t datasec = reserved + nfats * fatsz + root_secs;
     uint32_t data_sectors = total_sectors - datasec;
     uint32_t total_cl = data_sectors / spc;
 

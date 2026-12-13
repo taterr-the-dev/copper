@@ -1,6 +1,7 @@
 #include "ext.h"
 #include "extents.h"
 #include <kernel/syscall.h>
+#include <kernel/proc.h>
 
 #define PATH_BUF 1024
 #define MAX_SYMLINKS 8
@@ -41,12 +42,77 @@ static uint8_t mode_ft(struct ext_sb *s, uint16_t mode)
     return 0;
 }
 
+static void set_tail(struct ext_sb *s, uint8_t *bb);
+
+static int inline_lookup(struct ext_sb *s, uint32_t dino, const uint8_t *in, const char *name,
+                         size_t nl, uint32_t *out_ino, uint8_t *out_ft)
+{
+    if (nl == 2 && name[0] == '.' && name[1] == '.') {
+        uint8_t p[4];
+        ext_inline_read(s, in, 0, p, 4);
+        *out_ino = ext_rd32(p);
+        if (out_ft)
+            *out_ft = mode_ft(s, EXT_S_IFDIR);
+        return 0;
+    }
+    if (nl == 1 && name[0] == '.') {
+        *out_ino = dino;
+        if (out_ft)
+            *out_ft = mode_ft(s, EXT_S_IFDIR);
+        return 0;
+    }
+    uint32_t lim = ext_inline_size(s, in);
+    uint32_t io = 4;
+    uint8_t e[8];
+    while (io + 8 <= lim) {
+        ext_inline_read(s, in, io, e, 8);
+        uint16_t rec = ext_rd16(e + 4);
+        if (rec < 8 || (rec & 3) || io + rec > lim)
+            break;
+        if (8u + e[6] > rec)
+            break;
+        if (ext_rd32(e) && e[6] == nl) {
+            char nm[256];
+            ext_inline_read(s, in, io + 8, nm, nl);
+            if (memcmp(nm, name, nl) == 0) {
+                *out_ino = ext_rd32(e);
+                if (out_ft)
+                    *out_ft = e[7];
+                return 0;
+            }
+        }
+        io += rec;
+    }
+    return -1;
+}
+
+static int inline_is_empty(const struct ext_sb *s, const uint8_t *in)
+{
+    uint32_t lim = ext_inline_size(s, in);
+    uint32_t io = 4;
+    uint8_t e[8];
+    while (io + 8 <= lim) {
+        ext_inline_read(s, in, io, e, 8);
+        uint16_t rec = ext_rd16(e + 4);
+        if (rec < 8 || (rec & 3) || io + rec > lim)
+            break;
+        if (8u + e[6] > rec)
+            break;
+        if (ext_rd32(e) && e[6])
+            return 0;
+        io += rec;
+    }
+    return 1;
+}
+
 static int dir_find(struct ext_sb *s, uint32_t dino, const char *name, size_t nl, uint32_t *out_ino,
                     uint8_t *out_ft)
 {
     uint8_t din[EXT_INODE_MAX];
     if (ext_read_inode(s, dino, din))
         return -1;
+    if (ext_is_inline(din))
+        return inline_lookup(s, dino, din, name, nl, out_ino, out_ft);
     uint64_t size = ext_isize(din);
     uint8_t bb[4096];
     for (uint64_t off = 0; off < size; off += s->bs) {
@@ -191,6 +257,71 @@ static int resolve_parent(struct ext_sb *s, const char *path, uint32_t *dino, ch
     return 0;
 }
 
+static void fill_dirent(struct ext_sb *s, struct fs_dirent *out, const char *name, size_t nl,
+                        const uint8_t *in)
+{
+    if (nl > 255)
+        nl = 255;
+    memcpy(out->name, name, nl);
+    out->name[nl] = 0;
+    uint16_t mode = ext_rd16(in);
+    out->is_dir = (mode & EXT_S_IFMT) == EXT_S_IFDIR;
+    out->mode = mode & 0xFFF;
+    out->size = ext_isize(in);
+    out->uid = ext_rd16(in + 2);
+    out->gid = ext_rd16(in + 24);
+    (void)s;
+}
+
+static int inline_readdir(struct ext_sb *s, uint32_t dino, const uint8_t *din, int idx,
+                          struct fs_dirent *out)
+{
+    (void)dino;
+    if (idx == 0) {
+        fill_dirent(s, out, ".", 1, din);
+        return 0;
+    }
+    uint8_t p[4];
+    ext_inline_read(s, din, 0, p, 4);
+    uint32_t parent = ext_rd32(p);
+    if (idx == 1) {
+        uint8_t pin[EXT_INODE_MAX];
+        if (ext_read_inode(s, parent, pin))
+            return -1;
+        fill_dirent(s, out, "..", 2, pin);
+        return 0;
+    }
+    uint32_t lim = ext_inline_size(s, din);
+    uint32_t io = 4;
+    int n = 2;
+    uint8_t e[8];
+    while (io + 8 <= lim) {
+        ext_inline_read(s, din, io, e, 8);
+        uint16_t rec = ext_rd16(e + 4);
+        if (rec < 8 || (rec & 3) || io + rec > lim)
+            break;
+        if (8u + e[6] > rec)
+            break;
+        if (ext_rd32(e) && e[6]) {
+            if (n++ == idx) {
+                uint8_t cin[EXT_INODE_MAX];
+                if (ext_read_inode(s, ext_rd32(e), cin))
+                    return -1;
+                char nm[256];
+                uint8_t nl = e[6];
+                if (nl > 255)
+                    nl = 255;
+                ext_inline_read(s, din, io + 8, nm, nl);
+                nm[nl] = 0;
+                fill_dirent(s, out, nm, nl, cin);
+                return 0;
+            }
+        }
+        io += rec;
+    }
+    return -1;
+}
+
 int ext_readdir(void *sbp, const char *path, int idx, struct fs_dirent *out)
 {
     struct ext_sb *s = sbp;
@@ -202,6 +333,8 @@ int ext_readdir(void *sbp, const char *path, int idx, struct fs_dirent *out)
         return -1;
     if ((ext_rd16(in) & EXT_S_IFMT) != EXT_S_IFDIR)
         return -1;
+    if (ext_is_inline(in))
+        return inline_readdir(s, ino, in, idx, out);
     uint64_t size = ext_isize(in);
     int n = 0;
     uint8_t bb[4096];
@@ -247,6 +380,129 @@ static void set_tail(struct ext_sb *s, uint8_t *bb)
     t[7] = 0xDE;
 }
 
+static void inline_drop_xattr(struct ext_sb *s, uint8_t *in)
+{
+    if (s->inode_size <= 132)
+        return;
+    uint16_t extra = ext_rd16(in + 128);
+    if (extra < 4 || (uint32_t)128 + extra + 4 > s->inode_size)
+        return;
+    uint32_t base = 128u + extra;
+    if (ext_rd32(in + base) != 0xEA020000)
+        return;
+    uint32_t p = base + 4, ent = 0, esz = 0, end = 0;
+    while (p + 16 <= s->inode_size) {
+        uint8_t *e = in + p;
+        uint8_t nl = e[0];
+        if (nl == 0 && e[1] == 0 && ext_rd16(e + 2) == 0 && ext_rd32(e + 4) == 0 &&
+            ext_rd32(e + 8) == 0) {
+            end = p + 4;
+            break;
+        }
+        uint32_t es = (16u + nl + 3u) & ~3u;
+        if (p + es > s->inode_size)
+            break;
+        if (e[1] == 7 && nl == 4 && ext_rd32(e + 4) == 0 && memcmp(e + 16, "data", 4) == 0) {
+            ent = p;
+            esz = es;
+        }
+        p += es;
+    }
+    if (!ent || !end || end < ent + esz)
+        return;
+    memmove(in + ent, in + ent + esz, end - (ent + esz));
+    memset(in + end - esz, 0, esz);
+}
+
+int ext_inline_to_block(struct ext_sb *s, uint32_t ino, uint8_t *in)
+{
+    if (!ext_is_inline(in))
+        return 0;
+    uint16_t mode = ext_rd16(in);
+    uint64_t size = ext_isize(in);
+    uint32_t orig_flags = ext_rd32(in + 32);
+    uint32_t cap = ext_inline_size(s, in);
+    if (cap > s->bs)
+        cap = s->bs;
+    uint8_t old[EXT_INODE_MAX];
+    uint8_t bak[EXT_INODE_MAX];
+    memcpy(bak, in, s->inode_size);
+    ext_inline_read(s, in, 0, old, cap);
+    inline_drop_xattr(s, in);
+    memset(in + 40, 0, 60);
+    uint32_t flags = orig_flags & ~EXT4_INLINE_DATA_FL;
+    if (s->incompat & EXT_INCOMPAT_EXTENTS) {
+        flags |= EXT4_EXTENTS_FL;
+        ext_wr32(in + 32, flags);
+        ext4_extent_init_root(s, in);
+    } else {
+        ext_wr32(in + 32, flags);
+    }
+    uint32_t blk;
+    if (s->incompat & EXT_INCOMPAT_EXTENTS) {
+        blk = ext4_extent_alloc(s, ino, in, 0);
+    } else {
+        blk = ext_alloc_block(s);
+        if (blk) {
+            ext_wr32(in + 40, blk);
+            ext_inode_add_blocks(s, in, (int)(s->cluster_ratio ? s->cluster_ratio : 1));
+        }
+    }
+    if (!blk) {
+        memcpy(in, bak, s->inode_size);
+        return -ENOSPC;
+    }
+    uint8_t bb[4096];
+    memset(bb, 0, s->bs);
+    uint32_t lim = s->csum ? s->bs - 12 : s->bs;
+    if ((mode & EXT_S_IFMT) == EXT_S_IFDIR) {
+        uint8_t ft = mode_ft(s, EXT_S_IFDIR);
+        uint32_t parent = ext_rd32(old);
+        ext_wr32(bb, ino);
+        ext_wr16(bb + 4, 12);
+        bb[6] = 1;
+        bb[7] = ft;
+        bb[8] = '.';
+        ext_wr32(bb + 12, parent);
+        ext_wr16(bb + 16, 12);
+        bb[18] = 2;
+        bb[19] = ft;
+        bb[20] = '.';
+        bb[21] = '.';
+        uint32_t ilen = cap > 4 ? cap - 4 : 0;
+        if (24 + ilen > lim)
+            ilen = lim - 24;
+        if (ilen) {
+            memcpy(bb + 24, old + 4, ilen);
+            uint32_t copied = 24 + ilen;
+            uint32_t last = 24;
+            uint32_t io = 24;
+            while (io + 8 <= copied) {
+                uint16_t rec = ext_rd16(bb + io + 4);
+                if (rec < 8 || (rec & 3) || io + rec > copied)
+                    break;
+                last = io;
+                io += rec;
+            }
+            if (last + ext_rd16(bb + last + 4) == copied)
+                ext_wr16(bb + last + 4, (uint16_t)(lim - last));
+            else
+                ext_wr16(bb + 16, (uint16_t)(lim - 12));
+        } else {
+            ext_wr16(bb + 16, (uint16_t)(lim - 12));
+        }
+        ext_set_isize(in, s->bs);
+    } else {
+        uint32_t clen = size > cap ? cap : (uint32_t)size;
+        memcpy(bb, old, clen);
+    }
+    if (s->csum)
+        set_tail(s, bb);
+    ext_write_blk(s, blk, bb);
+    ext_write_inode(s, ino, in);
+    return 0;
+}
+
 static int unindex_dir(struct ext_sb *s, uint32_t dino, uint8_t *din)
 {
     uint64_t size = ext_isize(din);
@@ -281,6 +537,11 @@ static int add_dirent(struct ext_sb *s, uint32_t dino, const char *name, uint32_
     uint8_t din[EXT_INODE_MAX];
     if (ext_read_inode(s, dino, din))
         return -EIO;
+    if (ext_is_inline(din)) {
+        int r = ext_inline_to_block(s, dino, din);
+        if (r)
+            return r;
+    }
     if (ext_rd32(din + 32) & EXT_INDEX_FL) {
         int r = unindex_dir(s, dino, din);
         if (r)
@@ -347,6 +608,11 @@ static int locate(struct ext_sb *s, uint32_t dino, const char *name, uint32_t *b
     uint8_t din[EXT_INODE_MAX];
     if (ext_read_inode(s, dino, din))
         return -EIO;
+    if (ext_is_inline(din)) {
+        int r = ext_inline_to_block(s, dino, din);
+        if (r)
+            return r;
+    }
     uint64_t size = ext_isize(din);
     size_t nl = strlen(name);
     for (uint64_t off = 0; off < size; off += s->bs) {
@@ -412,9 +678,16 @@ static void new_inode(struct ext_sb *s, uint8_t *in, uint16_t mode, uint16_t lin
 {
     memset(in, 0, s->inode_size);
     ext_wr16(in, mode);
+    uint32_t u = current ? current->euid : 0;
+    uint32_t g = current ? current->egid : 0;
+    ext_wr16(in + 2, (uint16_t)u);
+    ext_wr16(in + 24, (uint16_t)g);
     ext_wr16(in + 26, links);
-    if (s->inode_size > 128)
+    if (s->inode_size > 128) {
+        ext_wr16(in + 0x78, (uint16_t)(u >> 16));
+        ext_wr16(in + 0x7A, (uint16_t)(g >> 16));
         ext_wr16(in + 0x80, s->extra_isize);
+    }
     if (s->incompat & EXT_INCOMPAT_EXTENTS) {
         ext_wr32(in + 32, EXT4_EXTENTS_FL);
         ext4_extent_init_root(s, in);
@@ -441,6 +714,8 @@ static void dir_nlink_dec(uint8_t *in)
 
 static int frees_blocks(struct ext_sb *s, const uint8_t *in)
 {
+    if (ext_is_inline(in))
+        return 0;
     uint16_t m = ext_rd16(in) & EXT_S_IFMT;
     if (m == EXT_S_IFREG || m == EXT_S_IFDIR)
         return 1;
@@ -582,6 +857,8 @@ int ext_mkdir(void *sbp, const char *path, uint32_t mode)
 
 static int dir_is_empty(struct ext_sb *s, uint32_t ino, uint8_t *in)
 {
+    if (ext_is_inline(in))
+        return inline_is_empty(s, in);
     uint64_t size = ext_isize(in);
     uint8_t bb[4096];
     for (uint64_t off = 0; off < size; off += s->bs) {

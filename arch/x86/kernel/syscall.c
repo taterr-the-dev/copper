@@ -14,7 +14,7 @@ extern uint64_t saved_rsp;
 #endif
 #include <kernel/acpi.h>
 #include <kernel/fd.h>
-struct fdent fdtables[64][MAXFD];
+struct fdent fdtables[MAX_PROCS][MAXFD];
 extern volatile uint64_t timer_ticks;
 #ifdef CONFIG_TTY
 #include <kernel/tty.h>
@@ -54,6 +54,10 @@ extern int64_t sys_listen(int, int);
 extern int64_t sys_accept(int, void *, int *);
 extern int64_t sys_tcp_read(int, void *, size_t);
 extern int64_t sys_tcp_write(int, const void *, size_t);
+extern int net_udp_pending(uint16_t port);
+extern int tcp_get_pcb(int fd);
+extern int tcp_readable(int pcb_idx);
+extern int tcp_writable(int pcb_idx);
 #endif
 extern char percpu_data[];
 extern int kbd_read(char *, int);
@@ -103,9 +107,15 @@ static inline bool access_ok(const void *ptr, size_t size) {
     return true;
   if (addr >= USER_SPACE_LIMIT)
     return false;
-  if (addr + size > USER_SPACE_LIMIT)
+  if (size > USER_SPACE_LIMIT - addr)
     return false;
+#ifdef CONFIG_VM
+  if (!current || current->pid == 0 || !current->cr3)
+    return true;
+  return vm_user_range_ok(current->cr3, addr, size) != 0;
+#else
   return true;
+#endif
 }
 
 __attribute__((unused)) static size_t safe_strnlen(const char *s, size_t maxlen) {
@@ -120,19 +130,165 @@ static int64_t sys_gettid(void) { return current ? current->pid : 0; }
 static int64_t sys_getppid(void) {
   return current ? proc_getppid() : 0;
 }
-static int64_t sys_getuid(void) { return 0; }
-static int64_t sys_getgid(void) { return 0; }
-static int64_t sys_geteuid(void) { return 0; }
-static int64_t sys_getegid(void) { return 0; }
+static int64_t sys_getuid(void) { return current ? current->uid : 0; }
+static int64_t sys_getgid(void) { return current ? current->gid : 0; }
+static int64_t sys_geteuid(void) { return current ? current->euid : 0; }
+static int64_t sys_getegid(void) { return current ? current->egid : 0; }
 static int64_t sys_setsid(void) { return 1; }
 
-static char cwd_table[64][256];
+static int64_t sys_setuid(uint32_t u) {
+  if (!current) return -EPERM;
+  if (current->euid == 0) {
+    current->uid = u;
+    current->euid = u;
+    current->suid = u;
+  } else if (u == current->uid || u == current->suid || u == current->euid) {
+    current->euid = u;
+  } else {
+    return -EPERM;
+  }
+  return 0;
+}
+
+static int64_t sys_setgid(uint32_t g) {
+  if (!current) return -EPERM;
+  if (current->euid == 0) {
+    current->gid = g;
+    current->egid = g;
+    current->sgid = g;
+  } else if (g == current->gid || g == current->sgid || g == current->egid) {
+    current->egid = g;
+  } else {
+    return -EPERM;
+  }
+  return 0;
+}
+
+static int euid_allowed(uint32_t v) {
+  if (!current) return 0;
+  if (current->euid == 0) return 1;
+  return v == current->uid || v == current->euid || v == current->suid;
+}
+
+static int egid_allowed(uint32_t v) {
+  if (!current) return 0;
+  if (current->euid == 0) return 1;
+  return v == current->gid || v == current->egid || v == current->sgid;
+}
+
+static int64_t sys_setreuid(uint32_t r, uint32_t e) {
+  if (!current) return -EPERM;
+  if (current->euid != 0) {
+    if (r != (uint32_t)-1 && !euid_allowed(r)) return -EPERM;
+    if (e != (uint32_t)-1 && !euid_allowed(e)) return -EPERM;
+  }
+  uint32_t olde = current->euid;
+  if (r != (uint32_t)-1) current->uid = r;
+  if (e != (uint32_t)-1) current->euid = e;
+  if (current->euid != 0 && (r != (uint32_t)-1 || e != olde))
+    current->suid = current->euid;
+  return 0;
+}
+
+static int64_t sys_setregid(uint32_t r, uint32_t e) {
+  if (!current) return -EPERM;
+  if (current->euid != 0) {
+    if (r != (uint32_t)-1 && !egid_allowed(r)) return -EPERM;
+    if (e != (uint32_t)-1 && !egid_allowed(e)) return -EPERM;
+  }
+  uint32_t olde = current->egid;
+  if (r != (uint32_t)-1) current->gid = r;
+  if (e != (uint32_t)-1) current->egid = e;
+  if (current->euid != 0 && (r != (uint32_t)-1 || e != olde))
+    current->sgid = current->egid;
+  return 0;
+}
+
+static int64_t sys_setresuid(uint32_t r, uint32_t e, uint32_t s) {
+  if (!current) return -EPERM;
+  if (current->euid != 0) {
+    if (r != (uint32_t)-1 && !euid_allowed(r)) return -EPERM;
+    if (e != (uint32_t)-1 && !euid_allowed(e)) return -EPERM;
+    if (s != (uint32_t)-1 && !euid_allowed(s)) return -EPERM;
+  }
+  if (r != (uint32_t)-1) current->uid = r;
+  if (e != (uint32_t)-1) current->euid = e;
+  if (s != (uint32_t)-1) current->suid = s;
+  return 0;
+}
+
+static int64_t sys_setresgid(uint32_t r, uint32_t e, uint32_t s) {
+  if (!current) return -EPERM;
+  if (current->euid != 0) {
+    if (r != (uint32_t)-1 && !egid_allowed(r)) return -EPERM;
+    if (e != (uint32_t)-1 && !egid_allowed(e)) return -EPERM;
+    if (s != (uint32_t)-1 && !egid_allowed(s)) return -EPERM;
+  }
+  if (r != (uint32_t)-1) current->gid = r;
+  if (e != (uint32_t)-1) current->egid = e;
+  if (s != (uint32_t)-1) current->sgid = s;
+  return 0;
+}
+
+static int64_t sys_getresuid(uint32_t *r, uint32_t *e, uint32_t *s) {
+  if (!access_ok(r, sizeof(uint32_t)) || !access_ok(e, sizeof(uint32_t)) ||
+      !access_ok(s, sizeof(uint32_t)))
+    return -EFAULT;
+  *r = current ? current->uid : 0;
+  *e = current ? current->euid : 0;
+  *s = current ? current->suid : 0;
+  return 0;
+}
+
+static int64_t sys_getresgid(uint32_t *r, uint32_t *e, uint32_t *s) {
+  if (!access_ok(r, sizeof(uint32_t)) || !access_ok(e, sizeof(uint32_t)) ||
+      !access_ok(s, sizeof(uint32_t)))
+    return -EFAULT;
+  *r = current ? current->gid : 0;
+  *e = current ? current->egid : 0;
+  *s = current ? current->sgid : 0;
+  return 0;
+}
+
+static inline char *cwd_of(void);
+
+static int64_t sys_chroot(const char *p) {
+  if (!current)
+    return -EPERM;
+  if (current->euid != 0)
+    return -EPERM;
+  if (!access_ok(p, 1))
+    return -EFAULT;
+  char abs[256];
+  resolve_path(p, abs, sizeof(abs));
+  if (!abs[0])
+    return -ENOENT;
+  size_t rl = strlen(abs);
+  if (rl >= sizeof(current->root))
+    return -ENAMETOOLONG;
+  struct fs_file f;
+  if (vfs_open(abs, &f))
+    return -ENOENT;
+  int isdir = (f.mode & 0170000) == 0040000;
+  vfs_close(&f);
+  if (!isdir)
+    return -ENOTDIR;
+  memcpy(current->root, abs, rl + 1);
+  current->rootlen = (uint32_t)rl;
+  char *cwd = cwd_of();
+  if (strncmp(cwd, abs, rl) != 0 || (cwd[rl] && cwd[rl] != '/')) {
+    memcpy(cwd, abs, rl + 1);
+  }
+  return 0;
+}
+
+static char cwd_table[MAX_PROCS][256];
 static int cwd_initialized = 0;
 
 static void cwd_init(void) {
   if (cwd_initialized)
     return;
-  for (int i = 0; i < 64; i++) {
+  for (int i = 0; i < MAX_PROCS; i++) {
     cwd_table[i][0] = '/';
     cwd_table[i][1] = '\0';
   }
@@ -142,7 +298,7 @@ static void cwd_init(void) {
 static inline char *cwd_of(void) {
   cwd_init();
   int p = current ? current->tgid : 0;
-  if (p < 0 || p >= 64)
+  if (p < 0 || p >= MAX_PROCS)
     p = 0;
   return cwd_table[p];
 }
@@ -155,9 +311,15 @@ void resolve_path(const char *p, char *out, size_t out_size) {
 
   static char temp[512];
   size_t t_len = 0;
+  size_t root_len = (current && current->rootlen) ? current->rootlen : 1;
+  if (root_len >= sizeof(temp) - 1)
+    root_len = 1;
 
   if (p[0] == '/') {
-    temp[0] = '\0';
+    const char *root = (current && current->rootlen) ? current->root : "/";
+    memcpy(temp, root, root_len);
+    temp[root_len] = '\0';
+    t_len = root_len;
   } else {
     char *cwd = cwd_of();
     size_t cwd_len = strlen(cwd);
@@ -178,9 +340,11 @@ void resolve_path(const char *p, char *out, size_t out_size) {
     if (len == 1 && start[0] == '.') {
       continue;
     } else if (len == 2 && start[0] == '.' && start[1] == '.') {
-      if (t_len > 1) {
+      if (t_len > root_len) {
         t_len--;
-        while (t_len > 0 && temp[t_len - 1] != '/') t_len--;
+        while (t_len > root_len && temp[t_len - 1] != '/') t_len--;
+        if (t_len < root_len) t_len = root_len;
+        temp[t_len] = '\0';
       }
     } else {
       if (t_len == 0 || temp[t_len - 1] != '/') {
@@ -206,7 +370,7 @@ void resolve_path(const char *p, char *out, size_t out_size) {
 
 struct fdent *fdtable_of(void) {
   int p = current ? current->tgid : 0;
-  if (p < 0 || p >= 64)
+  if (p < 0 || p >= MAX_PROCS)
     p = 0;
   return fdtables[p];
 }
@@ -228,8 +392,11 @@ static int fd_alloc(void) {
   return -EMFILE;
 }
 
+static void epoll_forget_fd(int tgid, int fd);
+static void epoll_release(int tgid, int fd);
+
 int proc_get_task_fd_path(int pid, int fd, char *buf, size_t sz) {
-  if (pid < 0 || pid >= 64)
+  if (pid < 0 || pid >= MAX_PROCS)
     return -1;
   if (fd < 0 || fd >= MAXFD)
     return -1;
@@ -242,7 +409,7 @@ int proc_get_task_fd_path(int pid, int fd, char *buf, size_t sz) {
 }
 
 void setup_std_fds(int pid) {
-  if (pid < 0 || pid >= 64)
+  if (pid < 0 || pid >= MAX_PROCS)
     return;
 
 #ifdef CONFIG_TTY
@@ -354,6 +521,19 @@ static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
   if (vfs_open(full_path, &fdtable[i].f)) {
     fdtable[i].used = 0;
     return -ENOENT;
+  }
+
+  int am = 4;
+  if ((fl & 3) == 1)
+    am = 2;
+  else if ((fl & 3) == 2)
+    am = 6;
+  if (fl & O_TRUNC)
+    am |= 2;
+  if (!vfs_check_perm(&fdtable[i].f, am)) {
+    vfs_close(&fdtable[i].f);
+    fdtable[i].used = 0;
+    return -EACCES;
   }
 
   if ((fl & O_TRUNC) && (fl & 3) && fdtable[i].f.ops && fdtable[i].f.ops->truncate &&
@@ -520,13 +700,17 @@ static int64_t sys_writefd(int fd, const char *b, size_t n) {
 }
 
 void cleanup_process_fds(int pid) {
-  if (pid < 0 || pid >= 64)
+  if (pid < 0 || pid >= MAX_PROCS)
     return;
 
   extern struct tty *console_tty;
 
   for (int i = 0; i < MAXFD; i++) {
     if (fdtables[pid][i].used) {
+      if (strcmp(fdtables[pid][i].path, "/epoll") == 0)
+        epoll_release(pid, i);
+      else
+        epoll_forget_fd(pid, i);
       if (fdtables[pid][i].f.tty == console_tty) {
         fdtables[pid][i].used = 0;
         continue; 
@@ -583,6 +767,11 @@ int64_t sys_closefd(int fd) {
       tcp_close(pcb);
   }
 #endif
+  int tgid = current ? current->tgid : 0;
+  if (strcmp(fdtable[fd].path, "/epoll") == 0)
+    epoll_release(tgid, fd);
+  else
+    epoll_forget_fd(tgid, fd);
   fdtable[fd].used = 0;
   vfs_close(&fdtable[fd].f);
   return 0;
@@ -863,20 +1052,19 @@ static int64_t sys_statx(int dfd, const char *path, int flags,
 }
 
 static int64_t sys_access(const char *p, int m) {
-  (void)m;
   char abs_path[256];
   resolve_path(p, abs_path, sizeof(abs_path));
 
   struct fs_file f;
   if (vfs_open(abs_path, &f) == 0) {
+    int ok = (m == 0) || vfs_check_perm(&f, m);
     vfs_close(&f);
-    return 0;
+    return ok ? 0 : -EACCES;
   }
 
   struct fs_dirent de;
-  if (vfs_readdir(abs_path, 0, &de) == 0) {
-    return 0;
-  }
+  if (vfs_readdir(abs_path, 0, &de) == 0)
+    return m ? -EACCES : 0;
 
   return -ENOENT;
 }
@@ -884,8 +1072,7 @@ static int64_t sys_access(const char *p, int m) {
 static int64_t sys_faccessat(int dfd, const char *p, int m, int flags) {
   (void)dfd;
   (void)flags;
-  (void)m;
-  
+
   char abs_path[256];
   resolve_path(p, abs_path, sizeof(abs_path));
 
@@ -896,14 +1083,14 @@ static int64_t sys_faccessat(int dfd, const char *p, int m, int flags) {
 
   struct fs_file f;
   if (vfs_open(abs_path, &f) == 0) {
+    int ok = (m == 0) || vfs_check_perm(&f, m);
     vfs_close(&f);
-    return 0;
+    return ok ? 0 : -EACCES;
   }
 
   struct fs_dirent de;
-  if (vfs_readdir(abs_path, 0, &de) == 0) {
-    return 0;
-  }
+  if (vfs_readdir(abs_path, 0, &de) == 0)
+    return m ? -EACCES : 0;
 
   return -ENOENT;
 }
@@ -920,15 +1107,15 @@ struct file_vma {
 #define MAX_VMAS 1024
 static struct file_vma vmas[MAX_VMAS];
 
-static uint64_t user_brk_base[64];
-static uint64_t user_brk_cur[64];
-static uint64_t user_mmap_base[64];
+static uint64_t user_brk_base[MAX_PROCS];
+static uint64_t user_brk_cur[MAX_PROCS];
+static uint64_t user_mmap_base[MAX_PROCS];
 
 static void munmap_page(uint64_t cr3, uint64_t a);
 
 static int64_t sys_brk(uint64_t a) {
   int pid = current ? current->tgid : 0;
-  if (pid >= 64)
+  if (pid >= MAX_PROCS)
     return -ENOMEM;
   uint64_t fl, cur, base;
   spin_lock_irqsave(&vm_lock, &fl);
@@ -969,7 +1156,7 @@ static int64_t sys_brk(uint64_t a) {
 }
 
 void reset_mm_state(int pid) {
-  if (pid >= 0 && pid < 64) {
+  if (pid >= 0 && pid < MAX_PROCS) {
     uint64_t fl;
     spin_lock_irqsave(&vm_lock, &fl);
     for (int i = 0; i < MAX_VMAS; i++) {
@@ -1000,7 +1187,7 @@ __attribute__((unused)) static void mmap_arena_get(void) {
 
 
 void proc_reap_cleanup(int pid) {
-  if (pid < 0 || pid >= 64)
+  if (pid < 0 || pid >= MAX_PROCS)
     return;
   cleanup_process_fds(pid);
   reset_mm_state(pid);
@@ -1073,7 +1260,7 @@ int handle_file_page_fault(uint64_t addr, uint64_t err_code) {
 static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
                         int64_t o) {
   int pid = current ? current->tgid : 0;
-  if (pid >= 64)
+  if (pid >= MAX_PROCS)
     return -ENOMEM;
   if (len == 0)
     return -EINVAL;
@@ -1089,10 +1276,14 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
     spin_lock_irqsave(&vm_lock, &fl);
     if (!user_mmap_base[pid])
       user_mmap_base[pid] = 0x0000600000000000ULL;
-    va = user_mmap_base[pid];
-    if (va >= 0x0000700000000000ULL) {
-      user_mmap_base[pid] = 0x0000600000000000ULL;
+    if (fixed) {
+      va = a & ~0xFFFULL;
+    } else {
       va = user_mmap_base[pid];
+      if (va >= 0x0000700000000000ULL) {
+        user_mmap_base[pid] = 0x0000600000000000ULL;
+        va = user_mmap_base[pid];
+      }
     }
     int vma_idx = -1;
     for (int i = 0; i < MAX_VMAS; i++) {
@@ -1112,8 +1303,17 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
     vmas[vma_idx].file_offset = o;
     vmas[vma_idx].prot = p;
     vmas[vma_idx].used = 1;
-    user_mmap_base[pid] += len;
+    if (!fixed)
+      user_mmap_base[pid] += len;
     spin_unlock_irqrestore(&vm_lock, fl);
+
+    if (fixed) {
+      for (size_t u = 0; u < len; u += 4096) {
+        spin_lock_irqsave(&vm_lock, &fl);
+        munmap_page(current->cr3, va + u);
+        spin_unlock_irqrestore(&vm_lock, fl);
+      }
+    }
 
     struct fs_file *mf = &fdtable[fd].f;
     uint64_t flags = 0x07;
@@ -1317,20 +1517,43 @@ static int64_t sys_mprotect(uint64_t addr, size_t len, int prot) {
   return 0;
 }
 
+static uint64_t now_ns(void) {
+  extern uint64_t tsc_hz, boot_tsc;
+  if (tsc_hz) {
+    uint64_t t = rdtsc();
+    if (t >= boot_tsc) {
+      uint64_t d = t - boot_tsc;
+      uint64_t s = d / tsc_hz;
+      uint64_t r = d % tsc_hz;
+      return s * 1000000000ULL + (r * 1000000000ULL) / tsc_hz;
+    }
+  }
+#ifdef CONFIG_SCHED_HZ
+  return timer_ticks * (1000000000ULL / CONFIG_SCHED_HZ);
+#else
+  return timer_ticks * 10000000ULL;
+#endif
+}
+
 static int64_t sys_gettimeofday(struct timeval *tv, void *tz) {
   (void)tz;
   if (tv) {
-    tv->tv_sec = 0;
-    tv->tv_usec = 0;
+    if (!access_ok(tv, sizeof(struct timeval)))
+      return -EFAULT;
+    uint64_t ns = now_ns();
+    tv->tv_sec = ns / 1000000000ULL;
+    tv->tv_usec = (ns % 1000000000ULL) / 1000ULL;
   }
   return 0;
 }
 static int64_t sys_clock_gettime(int c, struct timespec *ts) {
   (void)c;
   if (ts) {
-    uint64_t t = rdtsc();
-    ts->tv_sec = t / 1000000000UL;
-    ts->tv_nsec = t % 1000000000UL;
+    if (!access_ok(ts, sizeof(struct timespec)))
+      return -EFAULT;
+    uint64_t ns = now_ns();
+    ts->tv_sec = ns / 1000000000ULL;
+    ts->tv_nsec = ns % 1000000000ULL;
   }
   return 0;
 }
@@ -1669,7 +1892,7 @@ static int64_t do_clone(struct pt_regs *r, uint64_t flags, uint64_t stack, uint6
   proc_inherit_signals(rc);
 
   int parent_pid = current->tgid;
-  if (parent_pid >= 0 && parent_pid < 64 && rc >= 0 && rc < 64) {
+  if (parent_pid >= 0 && parent_pid < MAX_PROCS && rc >= 0 && rc < MAX_PROCS) {
     memcpy(fdtables[rc], fdtables[parent_pid], sizeof(fdtables[0]));
     for (int i = 0; i < MAXFD; i++) {
       if (fdtables[rc][i].used) {
@@ -2021,11 +2244,29 @@ struct tms {
   uint64_t tms_cstime;
 };
 
+static uint64_t ticks_to_user(uint64_t t) {
+#ifdef CONFIG_SCHED_HZ
+  return t * 100ULL / CONFIG_SCHED_HZ;
+#else
+  return t;
+#endif
+}
+
 static int64_t sys_times(struct tms *buf) {
-  if (buf && access_ok(buf, sizeof(struct tms))) {
-    memset(buf, 0, sizeof(struct tms));
+  if (buf) {
+    if (!access_ok(buf, sizeof(struct tms)))
+      return -EFAULT;
+    struct tms t;
+    memset(&t, 0, sizeof t);
+    if (current) {
+      t.tms_utime = ticks_to_user(current->utime_ticks);
+      t.tms_stime = ticks_to_user(current->stime_ticks);
+      t.tms_cutime = ticks_to_user(current->child_utime_ticks);
+      t.tms_cstime = ticks_to_user(current->child_stime_ticks);
+    }
+    memcpy(buf, &t, sizeof t);
   }
-  return 0;
+  return (int64_t)ticks_to_user(timer_ticks);
 }
 
 struct rusage {
@@ -2050,10 +2291,27 @@ struct rusage {
 };
 
 static int64_t sys_getrusage(int who, struct rusage *usage) {
-  (void)who;
-  if (usage && access_ok(usage, sizeof(struct rusage))) {
-    memset(usage, 0, sizeof(struct rusage));
+  if (!usage)
+    return -EFAULT;
+  if (!access_ok(usage, sizeof(struct rusage)))
+    return -EFAULT;
+  struct rusage ru;
+  memset(&ru, 0, sizeof ru);
+  if (current) {
+    uint64_t ut = current->utime_ticks;
+    uint64_t st = current->stime_ticks;
+    if (who == -1) {
+      ut = current->child_utime_ticks;
+      st = current->child_stime_ticks;
+    }
+    uint64_t ut_ns = ut * (1000000000ULL / (CONFIG_SCHED_HZ ? CONFIG_SCHED_HZ : 100));
+    uint64_t st_ns = st * (1000000000ULL / (CONFIG_SCHED_HZ ? CONFIG_SCHED_HZ : 100));
+    ru.ru_utime_tv_sec = ut_ns / 1000000000ULL;
+    ru.ru_utime_tv_usec = (ut_ns % 1000000000ULL) / 1000ULL;
+    ru.ru_stime_tv_sec = st_ns / 1000000000ULL;
+    ru.ru_stime_tv_usec = (st_ns % 1000000000ULL) / 1000ULL;
   }
+  memcpy(usage, &ru, sizeof ru);
   return 0;
 }
 
@@ -2139,13 +2397,503 @@ static int64_t sys_tgkill_nr(int tgid, int tid, int sig) {
   return proc_tgkill(tgid, tid, sig);
 }
 
+#define POLLIN 0x001
+#define POLLOUT 0x004
+#define POLLERR 0x008
+#define POLLHUP 0x010
+#define POLLNVAL 0x020
+#define KFD_SET_SIZE 128
+
+struct pollfd {
+  int fd;
+  short events;
+  short revents;
+};
+
+struct kfdset {
+  uint64_t bits[KFD_SET_SIZE / 8];
+};
+
+static int fd_net_port(const char *path, const char *prefix) {
+  const char *p = path + strlen(prefix);
+  int port = 0;
+  while (*p >= '0' && *p <= '9') {
+    port = port * 10 + (*p - '0');
+    p++;
+  }
+  return port;
+}
+
+static int fd_readable(int fd) {
+  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+    return 0;
+#ifdef CONFIG_TTY
+  if (fdtable[fd].f.tty)
+    return ((struct tty *)fdtable[fd].f.tty)->read_count > 0;
+#endif
+  if (strcmp(fdtable[fd].path, "/pipe/read") == 0) {
+    struct pipe_buf *pb = fdtable[fd].f.priv;
+    if (!pb)
+      return 1;
+    return pb->count > 0 || pb->write_closed;
+  }
+  if (strcmp(fdtable[fd].path, "/pipe/write") == 0)
+    return 0;
+#ifdef CONFIG_NET
+  if (strncmp(fdtable[fd].path, "/net/udp/", 9) == 0)
+    return net_udp_pending((uint16_t)fd_net_port(fdtable[fd].path, "/net/udp/"));
+  if (strncmp(fdtable[fd].path, "/net/tcp/", 9) == 0) {
+    int pcb = tcp_get_pcb(fd);
+    if (pcb < 0)
+      return 0;
+    return tcp_readable(pcb);
+  }
+#endif
+  return 1;
+}
+
+static int fd_writable(int fd) {
+  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+    return 0;
+#ifdef CONFIG_TTY
+  if (fdtable[fd].f.tty)
+    return 1;
+#endif
+  if (strcmp(fdtable[fd].path, "/pipe/read") == 0)
+    return 0;
+  if (strcmp(fdtable[fd].path, "/pipe/write") == 0) {
+    struct pipe_buf *pb = fdtable[fd].f.priv;
+    if (!pb)
+      return 0;
+    return pb->count < 4096;
+  }
+#ifdef CONFIG_NET
+  if (strncmp(fdtable[fd].path, "/net/udp/", 9) == 0)
+    return 1;
+  if (strncmp(fdtable[fd].path, "/net/tcp/", 9) == 0) {
+    int pcb = tcp_get_pcb(fd);
+    if (pcb < 0)
+      return 0;
+    return tcp_writable(pcb);
+  }
+#endif
+  return 1;
+}
+
+static short fd_poll_events(int fd, short events) {
+  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+    return POLLNVAL;
+  short r = 0;
+  if ((events & (POLLIN | POLLHUP)) && fd_readable(fd))
+    r |= POLLIN;
+  if ((events & POLLOUT) && fd_writable(fd))
+    r |= POLLOUT;
+  return r;
+}
+
+static int64_t poll_common(struct pollfd *fds, unsigned int nfds,
+                           int64_t timeout_ns, int has_deadline) {
+  if (nfds > 0) {
+    if ((uint64_t)nfds > USER_SPACE_LIMIT / sizeof(struct pollfd))
+      return -EINVAL;
+    if (!access_ok(fds, (size_t)nfds * sizeof(struct pollfd)))
+      return -EFAULT;
+  }
+  uint64_t start = now_ns();
+  for (;;) {
+    int ready = 0;
+    for (unsigned int i = 0; i < nfds; i++) {
+      short rev = 0;
+      if (fds[i].fd >= 0)
+        rev = fd_poll_events(fds[i].fd, fds[i].events);
+      fds[i].revents = rev;
+      if (rev)
+        ready++;
+    }
+    if (ready || !has_deadline)
+      return ready;
+    if (current && current->sig_pending)
+      return -EINTR;
+    if (now_ns() - start >= (uint64_t)timeout_ns)
+      return 0;
+    yield();
+  }
+}
+
+static int64_t sys_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
+  int has_deadline = timeout >= 0;
+  int64_t ns = has_deadline ? (int64_t)timeout * 1000000LL : 0;
+  return poll_common(fds, nfds, ns, has_deadline);
+}
+
+static int64_t sys_ppoll(struct pollfd *fds, unsigned int nfds,
+                         const struct timespec *timeout, const void *sigmask,
+                         size_t sigsetsize) {
+  (void)sigmask;
+  (void)sigsetsize;
+  int has_deadline = 0;
+  int64_t ns = 0;
+  if (timeout) {
+    if (!access_ok(timeout, sizeof(struct timespec)))
+      return -EFAULT;
+    has_deadline = 1;
+    ns = timeout->tv_sec * 1000000000LL + timeout->tv_nsec;
+    if (ns < 0)
+      ns = 0;
+  }
+  return poll_common(fds, nfds, ns, has_deadline);
+}
+
+#define EPOLL_CTL_ADD 1
+#define EPOLL_CTL_DEL 2
+#define EPOLL_CTL_MOD 3
+#define EPOLLIN 0x001
+#define EPOLLOUT 0x004
+#define EPOLLERR 0x008
+#define EPOLLHUP 0x010
+#define EPOLLRDHUP 0x2000
+#define MAX_EPOLL 8
+#define MAX_EPOLL_ENTRIES 32
+
+struct epoll_event {
+  uint32_t events;
+  uint64_t data;
+} __attribute__((packed));
+
+struct epoll_entry {
+  int used;
+  int fd;
+  uint32_t events;
+  uint64_t data;
+};
+
+struct epoll_inst {
+  int used;
+  int tgid;
+  int fd;
+  struct epoll_entry entries[MAX_EPOLL_ENTRIES];
+};
+
+static struct epoll_inst epolls[MAX_EPOLL];
+
+static struct epoll_inst *epoll_find(int tgid, int fd) {
+  for (int i = 0; i < MAX_EPOLL; i++)
+    if (epolls[i].used && epolls[i].tgid == tgid && epolls[i].fd == fd)
+      return &epolls[i];
+  return NULL;
+}
+
+static void epoll_forget_fd(int tgid, int fd) {
+  for (int i = 0; i < MAX_EPOLL; i++) {
+    if (!epolls[i].used || epolls[i].tgid != tgid)
+      continue;
+    for (int j = 0; j < MAX_EPOLL_ENTRIES; j++)
+      if (epolls[i].entries[j].used && epolls[i].entries[j].fd == fd)
+        epolls[i].entries[j].used = 0;
+  }
+}
+
+static void epoll_release(int tgid, int fd) {
+  struct epoll_inst *ep = epoll_find(tgid, fd);
+  if (ep)
+    memset(ep, 0, sizeof(*ep));
+}
+
+static int64_t sys_epoll_create(int flags) {
+  (void)flags;
+  int tgid = current ? current->tgid : 0;
+  struct epoll_inst *ep = NULL;
+  for (int i = 0; i < MAX_EPOLL; i++) {
+    if (!epolls[i].used) {
+      ep = &epolls[i];
+      break;
+    }
+  }
+  if (!ep)
+    return -EMFILE;
+  int fd = fd_alloc();
+  if (fd < 0)
+    return fd;
+  memset(ep, 0, sizeof(*ep));
+  memset(&fdtable[fd], 0, sizeof(struct fdent));
+  fdtable[fd].used = 1;
+  copy_str(fdtable[fd].path, "/epoll", 128);
+  ep->used = 1;
+  ep->tgid = tgid;
+  ep->fd = fd;
+  return fd;
+}
+
+static int64_t sys_epoll_ctl(int epfd, int op, int fd,
+                             struct epoll_event *event) {
+  int tgid = current ? current->tgid : 0;
+  struct epoll_inst *ep = epoll_find(tgid, epfd);
+  if (!ep)
+    return -EBADF;
+  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+    return -EBADF;
+  if (fd == epfd)
+    return -EINVAL;
+  struct epoll_entry *slot = NULL;
+  for (int i = 0; i < MAX_EPOLL_ENTRIES; i++) {
+    if (ep->entries[i].used && ep->entries[i].fd == fd) {
+      slot = &ep->entries[i];
+      break;
+    }
+  }
+  if (op == EPOLL_CTL_DEL) {
+    if (!slot)
+      return -ENOENT;
+    slot->used = 0;
+    return 0;
+  }
+  if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD)
+    return -EINVAL;
+  if (!event || !access_ok(event, sizeof(struct epoll_event)))
+    return -EFAULT;
+  if (op == EPOLL_CTL_ADD) {
+    if (slot)
+      return -EEXIST;
+    for (int i = 0; i < MAX_EPOLL_ENTRIES; i++) {
+      if (!ep->entries[i].used) {
+        slot = &ep->entries[i];
+        break;
+      }
+    }
+    if (!slot)
+      return -ENOSPC;
+    slot->used = 1;
+    slot->fd = fd;
+  } else if (!slot) {
+    return -ENOENT;
+  }
+  slot->events = event->events;
+  slot->data = event->data;
+  return 0;
+}
+
+static int64_t epoll_wait_common(int epfd, struct epoll_event *events,
+                                 int maxevents, int64_t timeout_ns,
+                                 int has_deadline) {
+  int tgid = current ? current->tgid : 0;
+  struct epoll_inst *ep = epoll_find(tgid, epfd);
+  if (!ep)
+    return -EBADF;
+  if (maxevents <= 0)
+    return -EINVAL;
+  if (!access_ok(events, (size_t)maxevents * sizeof(struct epoll_event)))
+    return -EFAULT;
+  uint64_t start = now_ns();
+  for (;;) {
+    int ready = 0;
+    for (int i = 0; i < MAX_EPOLL_ENTRIES && ready < maxevents; i++) {
+      struct epoll_entry *en = &ep->entries[i];
+      if (!en->used)
+        continue;
+      short rev = fd_poll_events(en->fd, (short)(en->events & (EPOLLIN | EPOLLOUT)));
+      if (!rev)
+        continue;
+      uint32_t ev = en->events & (EPOLLIN | EPOLLOUT | EPOLLRDHUP);
+      if (rev & POLLIN)
+        ev |= EPOLLIN;
+      if (rev & POLLOUT)
+        ev |= EPOLLOUT;
+      if (rev & POLLHUP)
+        ev |= EPOLLHUP;
+      if (rev & POLLERR)
+        ev |= EPOLLERR;
+      events[ready].events = ev;
+      events[ready].data = en->data;
+      ready++;
+    }
+    if (ready || !has_deadline)
+      return ready;
+    if (current && current->sig_pending)
+      return -EINTR;
+    if (now_ns() - start >= (uint64_t)timeout_ns)
+      return 0;
+    yield();
+  }
+}
+
+static int64_t sys_epoll_wait(int epfd, struct epoll_event *events,
+                              int maxevents, int timeout) {
+  int has_deadline = timeout >= 0;
+  int64_t ns = has_deadline ? (int64_t)timeout * 1000000LL : 0;
+  return epoll_wait_common(epfd, events, maxevents, ns, has_deadline);
+}
+
+static int64_t sys_epoll_pwait(int epfd, struct epoll_event *events,
+                               int maxevents, const struct timespec *timeout,
+                               const void *sigmask, size_t sigsetsize) {
+  (void)sigmask;
+  (void)sigsetsize;
+  int has_deadline = 0;
+  int64_t ns = 0;
+  if (timeout) {
+    if (!access_ok(timeout, sizeof(struct timespec)))
+      return -EFAULT;
+    has_deadline = 1;
+    ns = timeout->tv_sec * 1000000000LL + timeout->tv_nsec;
+    if (ns < 0)
+      ns = 0;
+  }
+  return epoll_wait_common(epfd, events, maxevents, ns, has_deadline);
+}
+
+static int64_t select_common(int nfds, struct kfdset *r, struct kfdset *w,
+                             struct kfdset *e, int64_t timeout_ns,
+                             int has_deadline) {
+  if (nfds < 0)
+    return -EINVAL;
+  int limit = nfds > MAXFD ? MAXFD : nfds;
+  struct kfdset orig_r, orig_w;
+  if (r)
+    orig_r = *r;
+  if (w)
+    orig_w = *w;
+  uint64_t start = now_ns();
+  for (;;) {
+    int ready = 0;
+    if (r)
+      *r = orig_r;
+    if (w)
+      *w = orig_w;
+    for (int fd = 0; fd < limit; fd++) {
+      int isr = r && ((orig_r.bits[fd >> 6] >> (fd & 63)) & 1);
+      int isw = w && ((orig_w.bits[fd >> 6] >> (fd & 63)) & 1);
+      if (!isr && !isw)
+        continue;
+      int rr = isr && fd_readable(fd);
+      int ww = isw && fd_writable(fd);
+      if (!rr && r)
+        r->bits[fd >> 6] &= ~(1ULL << (fd & 63));
+      if (!ww && w)
+        w->bits[fd >> 6] &= ~(1ULL << (fd & 63));
+      if (rr || ww)
+        ready++;
+    }
+    if (e)
+      memset(e->bits, 0, sizeof(e->bits));
+    if (ready || !has_deadline)
+      return ready;
+    if (current && current->sig_pending)
+      return -EINTR;
+    if (now_ns() - start >= (uint64_t)timeout_ns)
+      return 0;
+    yield();
+  }
+}
+
+static int64_t sys_select(int nfds, void *rfds, void *wfds, void *efds,
+                          struct timeval *timeout) {
+  struct kfdset r, w, e;
+  struct kfdset *rp = NULL, *wp = NULL, *ep = NULL;
+  if (rfds) {
+    if (!access_ok(rfds, KFD_SET_SIZE))
+      return -EFAULT;
+    memcpy(&r, rfds, KFD_SET_SIZE);
+    rp = &r;
+  }
+  if (wfds) {
+    if (!access_ok(wfds, KFD_SET_SIZE))
+      return -EFAULT;
+    memcpy(&w, wfds, KFD_SET_SIZE);
+    wp = &w;
+  }
+  if (efds) {
+    if (!access_ok(efds, KFD_SET_SIZE))
+      return -EFAULT;
+    memcpy(&e, efds, KFD_SET_SIZE);
+    ep = &e;
+  }
+  int has_deadline = 0;
+  int64_t ns = 0;
+  if (timeout) {
+    if (!access_ok(timeout, sizeof(struct timeval)))
+      return -EFAULT;
+    has_deadline = 1;
+    ns = timeout->tv_sec * 1000000000LL + timeout->tv_usec * 1000LL;
+    if (ns < 0)
+      ns = 0;
+  }
+  int64_t ret = select_common(nfds, rp, wp, ep, ns, has_deadline);
+  if (ret < 0)
+    return ret;
+  if (rfds)
+    memcpy(rfds, &r, KFD_SET_SIZE);
+  if (wfds)
+    memcpy(wfds, &w, KFD_SET_SIZE);
+  if (efds)
+    memcpy(efds, &e, KFD_SET_SIZE);
+  return ret;
+}
+
+static int64_t sys_pselect6(int nfds, void *rfds, void *wfds, void *efds,
+                            struct timespec *timeout, const void *sigmask) {
+  (void)sigmask;
+  struct kfdset r, w, e;
+  struct kfdset *rp = NULL, *wp = NULL, *ep = NULL;
+  if (rfds) {
+    if (!access_ok(rfds, KFD_SET_SIZE))
+      return -EFAULT;
+    memcpy(&r, rfds, KFD_SET_SIZE);
+    rp = &r;
+  }
+  if (wfds) {
+    if (!access_ok(wfds, KFD_SET_SIZE))
+      return -EFAULT;
+    memcpy(&w, wfds, KFD_SET_SIZE);
+    wp = &w;
+  }
+  if (efds) {
+    if (!access_ok(efds, KFD_SET_SIZE))
+      return -EFAULT;
+    memcpy(&e, efds, KFD_SET_SIZE);
+    ep = &e;
+  }
+  int has_deadline = 0;
+  int64_t ns = 0;
+  if (timeout) {
+    if (!access_ok(timeout, sizeof(struct timespec)))
+      return -EFAULT;
+    has_deadline = 1;
+    ns = timeout->tv_sec * 1000000000LL + timeout->tv_nsec;
+    if (ns < 0)
+      ns = 0;
+  }
+  int64_t ret = select_common(nfds, rp, wp, ep, ns, has_deadline);
+  if (ret < 0)
+    return ret;
+  if (rfds)
+    memcpy(rfds, &r, KFD_SET_SIZE);
+  if (wfds)
+    memcpy(wfds, &w, KFD_SET_SIZE);
+  if (efds)
+    memcpy(efds, &e, KFD_SET_SIZE);
+  return ret;
+}
+
 static int64_t syscall_dispatch_inner(struct pt_regs *r);
+static int user_ctx_valid(struct pt_regs *r) {
+  if (!r)
+    return 0;
+  if (r->saved_rip >= USER_SPACE_LIMIT)
+    return 0;
+  if (r->saved_rsp >= USER_SPACE_LIMIT)
+    return 0;
+  return 1;
+}
 int64_t syscall_dispatch(struct pt_regs *r) {
+  if (!user_ctx_valid(r))
+    kill_current(SIGSEGV);
   int64_t ret = syscall_dispatch_inner(r);
   if (current && current->sig_pending) {
     r->rax = (uint64_t)ret;
     proc_deliver_regs(r);
   }
+  if (!user_ctx_valid(r))
+    kill_current(SIGSEGV);
   return ret;
 }
 
@@ -2177,26 +2925,20 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_fstatfd((int)r->rdi, (void *)r->rsi);
   case 6:
     return stat_path((const char *)r->rdi, (void *)r->rsi);
-  case 7: {
-    return 1;
-  }
-  case 23: {
-    if (r->rsi > 0 && r->rsi < USER_SPACE_LIMIT) {
-        uint64_t *readfds = (uint64_t *)r->rsi;
-        *readfds |= 1; 
-    }
-    return 1;
-  }
-  case 270: {
-    if (r->rsi > 0 && r->rsi < USER_SPACE_LIMIT) {
-        uint64_t *readfds = (uint64_t *)r->rsi;
-        *readfds |= 1;
-    }
-    return 1;
-  }
-  case 271: {
-    return 1;
-  }
+  case 7:
+    return sys_poll((struct pollfd *)r->rdi, (unsigned int)r->rsi,
+                    (int)r->rdx);
+  case 23:
+    return sys_select((int)r->rdi, (void *)r->rsi, (void *)r->rdx,
+                      (void *)r->r10, (struct timeval *)r->r8);
+  case 270:
+    return sys_pselect6((int)r->rdi, (void *)r->rsi, (void *)r->rdx,
+                        (void *)r->r10, (struct timespec *)r->r8,
+                        (const void *)r->r9);
+  case 271:
+    return sys_ppoll((struct pollfd *)r->rdi, (unsigned int)r->rsi,
+                     (const struct timespec *)r->rdx, (const void *)r->r10,
+                     (size_t)r->r8);
   case 8:
     return sys_lseekfd((int)r->rdi, (long)r->rsi, (int)r->rdx);
   case 17:
@@ -2251,6 +2993,24 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_futex(r);
   case 217:
     return sys_getdents64((int)r->rdi, (void *)r->rsi, r->rdx);
+  case 213:
+    return sys_epoll_create((int)r->rdi);
+  case 291:
+    return sys_epoll_create((int)r->rdi);
+  case 232:
+    return sys_epoll_wait((int)r->rdi, (struct epoll_event *)r->rsi,
+                          (int)r->rdx, (int)r->r10);
+  case 233:
+    return sys_epoll_ctl((int)r->rdi, (int)r->rsi, (int)r->rdx,
+                         (struct epoll_event *)r->r10);
+  case 281:
+    return sys_epoll_pwait((int)r->rdi, (struct epoll_event *)r->rsi,
+                           (int)r->rdx, (const struct timespec *)r->r10,
+                           (const void *)r->r8, (size_t)r->r9);
+  case 441:
+    return sys_epoll_pwait((int)r->rdi, (struct epoll_event *)r->rsi,
+                           (int)r->rdx, (const struct timespec *)r->r10,
+                           NULL, 0);
   case 229:
     return 0;
   case 235:
@@ -2343,8 +3103,29 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
   }
   case 60:
     return sys_exit((int)r->rdi);
-  case 61:
-    return wait4((int)r->rdi, (int *)r->rsi);
+  case 61: {
+    int *status = (int *)r->rsi;
+    struct rusage *ru = (struct rusage *)r->r10;
+    if (status && !access_ok(status, sizeof(int)))
+      return -EFAULT;
+    if (ru && !access_ok(ru, sizeof(struct rusage)))
+      return -EFAULT;
+    uint64_t ut = 0, st = 0;
+    int rc = wait4((int)r->rdi, status, (int)r->rdx, &ut, &st);
+    if (rc > 0 && ru) {
+      struct rusage k;
+      memset(&k, 0, sizeof k);
+      uint64_t hz = CONFIG_SCHED_HZ ? CONFIG_SCHED_HZ : 100;
+      uint64_t ut_ns = ut * (1000000000ULL / hz);
+      uint64_t st_ns = st * (1000000000ULL / hz);
+      k.ru_utime_tv_sec = ut_ns / 1000000000ULL;
+      k.ru_utime_tv_usec = (ut_ns % 1000000000ULL) / 1000ULL;
+      k.ru_stime_tv_sec = st_ns / 1000000000ULL;
+      k.ru_stime_tv_usec = (st_ns % 1000000000ULL) / 1000ULL;
+      memcpy(ru, &k, sizeof k);
+    }
+    return rc;
+  }
   case 62:
     return sys_kill((int)r->rdi, (int)r->rsi);
   case 63:
@@ -2377,18 +3158,32 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_getuid();
   case 104:
     return sys_getgid();
+  case 105:
+    return sys_setuid((uint32_t)r->rdi);
+  case 106:
+    return sys_setgid((uint32_t)r->rdi);
   case 107:
     return sys_geteuid();
   case 108:
     return sys_getegid();
+  case 113:
+    return sys_setreuid((uint32_t)r->rdi, (uint32_t)r->rsi);
+  case 114:
+    return sys_setregid((uint32_t)r->rdi, (uint32_t)r->rsi);
+  case 117:
+    return sys_setresuid((uint32_t)r->rdi, (uint32_t)r->rsi, (uint32_t)r->rdx);
+  case 118:
+    return sys_getresuid((uint32_t *)r->rdi, (uint32_t *)r->rsi, (uint32_t *)r->rdx);
+  case 119:
+    return sys_setresgid((uint32_t)r->rdi, (uint32_t)r->rsi, (uint32_t)r->rdx);
+  case 120:
+    return sys_getresgid((uint32_t *)r->rdi, (uint32_t *)r->rsi, (uint32_t *)r->rdx);
+  case 161:
+    return sys_chroot((const char *)r->rdi);
   case 110:
     return sys_getppid();
   case 112:
     return sys_setsid();
-  case 118:
-    return 0;
-  case 120:
-    return 0;
   case 121:
     return 0;
   case 131:

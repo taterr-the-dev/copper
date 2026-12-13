@@ -86,8 +86,8 @@ void kernel_main(uint32_t magic, uint32_t mboot_ptr) {
   mb_init((uint64_t)(uint32_t)mboot_ptr);
   {
     extern char _kernel_end[];
-    uint64_t kend = ((uint64_t)_kernel_end + 0x100000) & ~0xFFFULL;
-    pmm_reserve(0x100000, kend);
+    uint64_t kend = ((uint64_t)_kernel_end + 0xFFF) & ~0xFFFULL;
+    pmm_reserve(0x10000000, kend);
     con_puts("[OK] pmm: kernel reserved up to ");
     {
       const char *hx = "0123456789abcdef";

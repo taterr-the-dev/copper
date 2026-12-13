@@ -20,6 +20,8 @@ void vm_init(void) {
 }
 static uint64_t *alloc_table(void) {
   uint64_t f = pmm_alloc();
+  if (f)
+    memset((void *)f, 0, 4096);
   return (uint64_t *)f;
 }
 
@@ -28,14 +30,14 @@ static int map_nolock(uint64_t *p4, uint64_t va, uint64_t pa, uint64_t fl,
   int i4 = (va >> 39) & 511, i3 = (va >> 30) & 511, i2 = (va >> 21) & 511,
       i1 = (va >> 12) & 511;
   if (!(p4[i4] & PTE_P)) {
-    uint64_t f = pmm_alloc();
+    uint64_t f = (uint64_t)alloc_table();
     if (!f)
       return -1;
     p4[i4] = f | 0x07;
   }
   uint64_t *p3 = (uint64_t *)(p4[i4] & MASK);
   if (!(p3[i3] & PTE_P)) {
-    uint64_t f = pmm_alloc();
+    uint64_t f = (uint64_t)alloc_table();
     if (!f)
       return -1;
     p3[i3] = f | 0x07;
@@ -45,7 +47,7 @@ static int map_nolock(uint64_t *p4, uint64_t va, uint64_t pa, uint64_t fl,
     uint64_t old = p2[i2];
     uint64_t base2 = old & ~0x1FFFFFULL;
     uint64_t fl2 = (old & 0xFFF) & ~0x80ULL;
-    uint64_t pt = pmm_alloc();
+    uint64_t pt = (uint64_t)alloc_table();
     if (!pt)
       return -1;
     uint64_t *p1t = (uint64_t *)pt;
@@ -54,7 +56,7 @@ static int map_nolock(uint64_t *p4, uint64_t va, uint64_t pa, uint64_t fl,
     p2[i2] = pt | 0x07;
   }
   if (!(p2[i2] & PTE_P)) {
-    uint64_t f = pmm_alloc();
+    uint64_t f = (uint64_t)alloc_table();
     if (!f)
       return -1;
     p2[i2] = f | 0x07;
@@ -90,7 +92,7 @@ void vm_map_kernel_shared(uint64_t va, uint64_t pa, uint64_t fl) {
   spin_lock_irqsave(&vm_lock, &flags);
   uint64_t *p4 = (uint64_t *)boot_cr3;
   if (!(p4[KSHARED_IDX] & PTE_P))
-    p4[KSHARED_IDX] = pmm_alloc() | 0x03;
+    p4[KSHARED_IDX] = (uint64_t)alloc_table() | 0x03;
   map_nolock(p4, va, pa, fl, 0);
   spin_unlock_irqrestore(&vm_lock, flags);
 }
@@ -322,6 +324,87 @@ int vm_cow_handle(uint64_t *cr3, uint64_t va) {
 
 void vm_map_np(uint64_t *cr3, uint64_t virt, uint64_t flags) {
   vm_map(cr3, virt, 0, flags);
+}
+
+#define USER_LIMIT_VA 0x0000800000000000ULL
+
+static int user_page_ok_nolock(uint64_t *p4, uint64_t va) {
+  uint64_t p4e = p4[(va >> 39) & 511];
+  if (!(p4e & PTE_P) || !(p4e & 0x4))
+    return 0;
+  if (p4e & 0x80)
+    return 1;
+  uint64_t *p3 = (uint64_t *)(p4e & MASK);
+  uint64_t p3e = p3[(va >> 30) & 511];
+  if (!(p3e & PTE_P) || !(p3e & 0x4))
+    return 0;
+  if (p3e & 0x80)
+    return 1;
+  uint64_t *p2 = (uint64_t *)(p3e & MASK);
+  uint64_t p2e = p2[(va >> 21) & 511];
+  if (!(p2e & PTE_P) || !(p2e & 0x4))
+    return 0;
+  if (p2e & 0x80)
+    return 1;
+  uint64_t *p1 = (uint64_t *)(p2e & MASK);
+  uint64_t p1e = p1[(va >> 12) & 511];
+  if (!(p1e & PTE_P) || !(p1e & 0x4))
+    return 0;
+  return 1;
+}
+
+int vm_user_range_ok(uint64_t cr3, uint64_t addr, uint64_t size) {
+  if (size == 0)
+    return 1;
+  if (!cr3 || addr >= USER_LIMIT_VA)
+    return 0;
+  if (size > USER_LIMIT_VA - addr)
+    return 0;
+  uint64_t last = addr + size - 1;
+  uint64_t va = addr & ~0xFFFULL;
+  uint64_t end = last & ~0xFFFULL;
+  uint64_t flags;
+  spin_lock_irqsave(&vm_lock, &flags);
+  for (;;) {
+    if (!user_page_ok_nolock((uint64_t *)cr3, va)) {
+      spin_unlock_irqrestore(&vm_lock, flags);
+      return 0;
+    }
+    if (va >= end)
+      break;
+    va += 4096;
+  }
+  spin_unlock_irqrestore(&vm_lock, flags);
+  return 1;
+}
+
+int vm_user_fixup_write(uint64_t cr3, uint64_t va) {
+  if (!cr3 || va >= USER_LIMIT_VA)
+    return 0;
+  uint64_t flags;
+  int ret = 0;
+  spin_lock_irqsave(&vm_lock, &flags);
+  uint64_t *p4 = (uint64_t *)cr3;
+  uint64_t p4e = p4[(va >> 39) & 511];
+  if ((p4e & PTE_P) && !(p4e & 0x80)) {
+    uint64_t *p3 = (uint64_t *)(p4e & MASK);
+    uint64_t p3e = p3[(va >> 30) & 511];
+    if ((p3e & PTE_P) && !(p3e & 0x80)) {
+      uint64_t *p2 = (uint64_t *)(p3e & MASK);
+      uint64_t p2e = p2[(va >> 21) & 511];
+      if ((p2e & PTE_P) && !(p2e & 0x80)) {
+        uint64_t *p1 = (uint64_t *)(p2e & MASK);
+        uint64_t *slot = &p1[(va >> 12) & 511];
+        if ((*slot & PTE_P) && (*slot & 0x4) && !(*slot & 0x2)) {
+          *slot |= 0x2;
+          __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+          ret = 1;
+        }
+      }
+    }
+  }
+  spin_unlock_irqrestore(&vm_lock, flags);
+  return ret;
 }
 
 #endif

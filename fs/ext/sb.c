@@ -4,6 +4,7 @@
 extern int bcache_read(const void *dev, uint64_t disk_block, void *buf, uint32_t len);
 extern void bcache_store(const void *dev, uint64_t disk_block, const void *buf, uint32_t len);
 extern void bcache_invalidate(const void *dev, uint64_t disk_block);
+extern void bcache_readahead(const void *dev, uint64_t disk_block, uint32_t len, int n);
 
 static uint32_t rd32(const uint8_t *p)
 {
@@ -57,8 +58,16 @@ int ext_read_blk(struct ext_sb *s, uint32_t blk, void *buf)
     if (bcache_read(s->dev, disk_block, buf, s->bs))
         return 0;
     int ret = rb(s, disk_block, buf, s->bs);
-    if (ret == 0)
+    if (ret == 0) {
         bcache_store(s->dev, disk_block, buf, s->bs);
+        int ra = 4;
+        if (s->blocks > blk + 1 && s->blocks - (blk + 1) < (uint32_t)ra)
+            ra = (int)(s->blocks - (blk + 1));
+        if (s->blocks <= blk + 1)
+            ra = 0;
+        if (ra > 0)
+            bcache_readahead(s->dev, disk_block, s->bs, ra);
+    }
     return ret;
 }
 
@@ -74,11 +83,16 @@ static uint8_t *gd_ptr(struct ext_sb *s, uint32_t g)
     return s->gdt + (uint64_t)g * s->desc_size;
 }
 
+static uint32_t gd_block_loc(struct ext_sb *s, uint32_t nr);
+
 static void gd_flush(struct ext_sb *s, uint32_t g)
 {
     uint8_t *gd = gd_ptr(s, g);
     ext_gd_csum_set(s, g, gd);
-    wb(s, (uint64_t)s->bgdt_block * s->bs + (uint64_t)g * s->desc_size, gd, s->desc_size);
+    uint32_t dpb = s->bs / s->desc_size;
+    uint32_t idx = g / dpb;
+    uint32_t off = (g % dpb) * s->desc_size;
+    wb(s, (uint64_t)gd_block_loc(s, idx) * s->bs + off, gd, s->desc_size);
 }
 
 static int gd_wide(struct ext_sb *s)
@@ -148,6 +162,83 @@ int ext_write_inode(struct ext_sb *s, uint32_t ino, const uint8_t *raw)
     return wb(s, (uint64_t)itbl * s->bs + (uint64_t)idx * s->inode_size, tmp, s->inode_size);
 }
 
+static int inline_xattr(const struct ext_sb *s, const uint8_t *in, uint32_t *voff, uint32_t *vsz)
+{
+    *voff = 0;
+    *vsz = 0;
+    if (s->inode_size <= 132)
+        return -1;
+    uint16_t extra = ext_rd16(in + 128);
+    if (extra < 4 || (uint32_t)128 + extra + 4 > s->inode_size)
+        return -1;
+    uint32_t base = 128u + extra;
+    if (ext_rd32(in + base) != 0xEA020000)
+        return -1;
+    uint32_t off = base + 4;
+    while (off + 16 <= s->inode_size) {
+        const uint8_t *e = in + off;
+        uint8_t nl = e[0], ni = e[1];
+        uint16_t vo = ext_rd16(e + 2);
+        uint32_t vi = ext_rd32(e + 4);
+        uint32_t vs = ext_rd32(e + 8);
+        if (nl == 0 && ni == 0 && vo == 0 && vi == 0 && vs == 0)
+            break;
+        uint32_t esz = (16u + nl + 3u) & ~3u;
+        if (off + esz > s->inode_size)
+            break;
+        if (ni == 7 && nl == 4 && !vi && memcmp(e + 16, "data", 4) == 0) {
+            uint32_t v = base + 4 + vo;
+            if (vs > s->inode_size || v + vs > s->inode_size)
+                return -1;
+            *voff = v;
+            *vsz = vs;
+            return 0;
+        }
+        off += esz;
+    }
+    return -1;
+}
+
+uint32_t ext_inline_size(const struct ext_sb *s, const uint8_t *in)
+{
+    uint32_t voff, vsz;
+    if (inline_xattr(s, in, &voff, &vsz) == 0)
+        return 60 + vsz;
+    return 60;
+}
+
+void ext_inline_read(const struct ext_sb *s, const uint8_t *in, uint64_t pos, void *out, size_t len)
+{
+    uint8_t *dst = out;
+    uint32_t voff, vsz;
+    int has = inline_xattr(s, in, &voff, &vsz) == 0;
+    uint32_t cap = has ? 60 + vsz : 60;
+    if (pos >= cap) {
+        memset(dst, 0, len);
+        return;
+    }
+    size_t n = 0;
+    if (pos < 60) {
+        size_t c = len;
+        if (pos + c > 60)
+            c = 60 - (size_t)pos;
+        memcpy(dst, in + 40 + pos, c);
+        n = c;
+    }
+    if (n < len) {
+        uint64_t p2 = pos + n;
+        if (has && p2 >= 60 && p2 - 60 < vsz) {
+            size_t c = len - n;
+            if (p2 - 60 + c > vsz)
+                c = vsz - (size_t)(p2 - 60);
+            memcpy(dst + n, in + voff + (p2 - 60), c);
+            n += c;
+        }
+        if (n < len)
+            memset(dst + n, 0, len - n);
+    }
+}
+
 static void sb_adjust(struct ext_sb *s, int dblocks, int dinodes)
 {
     uint8_t sb[1024];
@@ -185,38 +276,45 @@ static int has_super(struct ext_sb *s, uint32_t g)
     return 0;
 }
 
-static void mark_range(uint8_t *buf, uint32_t from, uint32_t to, uint32_t bpg)
+static void mark_clusters(uint8_t *buf, uint32_t from, uint32_t to, uint32_t ratio, uint32_t ncl)
 {
-    for (uint32_t i = from; i < to && i < bpg; i++)
+    uint32_t a = from / ratio;
+    uint32_t b = (to + ratio - 1) / ratio;
+    for (uint32_t i = a; i < b && i < ncl; i++)
         buf[i / 8] |= 1 << (i & 7);
 }
 
 static void init_block_bitmap(struct ext_sb *s, uint32_t g, uint8_t *buf)
 {
     memset(buf, 0, s->bs);
+    uint32_t ratio = s->cluster_ratio ? s->cluster_ratio : 1;
     uint64_t gstart = (uint64_t)s->first_data_block + (uint64_t)g * s->bpg;
     uint64_t gend = gstart + s->bpg;
     if (gend > s->blocks)
         gend = s->blocks;
+    uint32_t ncl = (uint32_t)((gend - gstart + ratio - 1) / ratio);
     if (has_super(s, g)) {
         uint32_t gdt_blocks = ((uint64_t)s->groups * s->desc_size + s->bs - 1) / s->bs;
-        mark_range(buf, 0, 1 + gdt_blocks + s->reserved_gdt, s->bpg);
+        uint32_t pre = 1 + gdt_blocks + s->reserved_gdt;
+        if (s->bs == 1024 && s->first_data_block == 0 && g == 0)
+            pre++;
+        mark_clusters(buf, 0, pre, ratio, ncl);
     }
     for (uint32_t h = 0; h < s->groups; h++) {
         uint8_t *gd = gd_ptr(s, h);
         uint64_t bbm = gd_loc(s, gd, 0, 32), ibm = gd_loc(s, gd, 4, 36), it = gd_loc(s, gd, 8, 40);
         if (bbm >= gstart && bbm < gend)
-            mark_range(buf, bbm - gstart, bbm - gstart + 1, s->bpg);
+            mark_clusters(buf, (uint32_t)(bbm - gstart), (uint32_t)(bbm - gstart + 1), ratio, ncl);
         if (ibm >= gstart && ibm < gend)
-            mark_range(buf, ibm - gstart, ibm - gstart + 1, s->bpg);
+            mark_clusters(buf, (uint32_t)(ibm - gstart), (uint32_t)(ibm - gstart + 1), ratio, ncl);
         for (uint32_t k = 0; k < s->itb_per_group; k++) {
             uint64_t b = it + k;
             if (it && b >= gstart && b < gend)
-                mark_range(buf, b - gstart, b - gstart + 1, s->bpg);
+                mark_clusters(buf, (uint32_t)(b - gstart), (uint32_t)(b - gstart + 1), ratio, ncl);
         }
     }
-    mark_range(buf, (uint32_t)(gend - gstart), s->bpg, s->bpg);
-    for (uint32_t i = s->bpg; i < s->bs * 8; i++)
+    mark_clusters(buf, (uint32_t)(gend - gstart), s->bpg, ratio, ncl);
+    for (uint32_t i = ncl; i < s->bs * 8; i++)
         buf[i / 8] |= 1 << (i & 7);
 }
 
@@ -238,6 +336,7 @@ static uint32_t count_zero(const uint8_t *buf, uint32_t nbits)
 
 static uint32_t alloc_block_nolock(struct ext_sb *s, uint32_t goal)
 {
+    uint32_t ratio = s->cluster_ratio ? s->cluster_ratio : 1;
     uint32_t sg = 0, sbit = 0;
     if (goal >= s->first_data_block && goal < s->blocks) {
         sg = (goal - s->first_data_block) / s->bpg;
@@ -264,23 +363,24 @@ static uint32_t alloc_block_nolock(struct ext_sb *s, uint32_t goal)
         uint64_t gstart = (uint64_t)s->first_data_block + (uint64_t)g * s->bpg;
         uint32_t limit = s->bpg;
         if (gstart + limit > s->blocks)
-            limit = s->blocks - gstart;
-        uint32_t from = (pass == 0) ? sbit : 0;
-        for (uint32_t i = from; i < limit; i++) {
+            limit = (uint32_t)(s->blocks - gstart);
+        uint32_t units = limit / ratio;
+        uint32_t from = (pass == 0) ? sbit / ratio : 0;
+        for (uint32_t i = from; i < units; i++) {
             if (buf[i / 8] & (1 << (i & 7)))
                 continue;
             buf[i / 8] |= 1 << (i & 7);
             if (uninit)
-                freeb = count_zero(buf, limit) + 1;
+                freeb = count_zero(buf, units) + 1;
             wb(s, (uint64_t)bbm * s->bs, buf, s->bs);
             bcache_invalidate(s->dev, (uint64_t)bbm * s->bs);
             gd_set32(s, gd, 12, 44, freeb - 1);
             wr16(gd + 18, flags & ~EXT_BG_BLOCK_UNINIT);
             ext_bitmap_csum_set(s, gd, buf, 0);
             gd_flush(s, g);
-            sb_adjust(s, -1, 0);
+            sb_adjust(s, -(int)ratio, 0);
             kfree(buf);
-            return (uint32_t)(gstart + i);
+            return (uint32_t)(gstart + (uint64_t)i * ratio);
         }
     }
     kfree(buf);
@@ -340,8 +440,9 @@ static void free_block_nolock(struct ext_sb *s, uint32_t blk)
 {
     if (blk < s->first_data_block || blk >= s->blocks)
         return;
+    uint32_t ratio = s->cluster_ratio ? s->cluster_ratio : 1;
     uint32_t g = (blk - s->first_data_block) / s->bpg;
-    uint32_t bit = (blk - s->first_data_block) % s->bpg;
+    uint32_t bit = ((blk - s->first_data_block) % s->bpg) / ratio;
     uint8_t *gd = gd_ptr(s, g);
     uint32_t bbm = gd_loc(s, gd, 0, 32);
     if (!bbm)
@@ -364,7 +465,7 @@ static void free_block_nolock(struct ext_sb *s, uint32_t blk)
         gd_set32(s, gd, 12, 44, gd_free_blocks(s, gd) + 1);
         ext_bitmap_csum_set(s, gd, buf, 0);
         gd_flush(s, g);
-        sb_adjust(s, 1, 0);
+        sb_adjust(s, (int)ratio, 0);
     }
     bcache_invalidate(s->dev, (uint64_t)blk * s->bs);
     kfree(buf);
@@ -372,6 +473,17 @@ static void free_block_nolock(struct ext_sb *s, uint32_t blk)
 
 static void free_range_nolock(struct ext_sb *s, uint32_t start, uint32_t count)
 {
+    uint32_t ratio = s->cluster_ratio ? s->cluster_ratio : 1;
+    if (ratio > 1 && count) {
+        uint64_t a = start, b = (uint64_t)start + count;
+        uint64_t fb = s->first_data_block;
+        if ((a - fb) % ratio)
+            a += ratio - ((a - fb) % ratio);
+        b -= (b - fb) % ratio;
+        for (uint64_t c = a; c < b; c += ratio)
+            free_block_nolock(s, (uint32_t)c);
+        return;
+    }
     uint8_t *buf = kmalloc(s->bs);
     if (!buf)
         return;
@@ -487,17 +599,49 @@ void ext_free_inode(struct ext_sb *s, uint32_t ino, int was_dir)
     spin_unlock_irqrestore(&s->lock, flags);
 }
 
+static uint32_t gd_block_loc(struct ext_sb *s, uint32_t nr)
+{
+    uint32_t dpb = s->bs / s->desc_size;
+    if (!(s->incompat & EXT_INCOMPAT_META_BG) || nr < s->first_meta_bg) {
+        uint32_t base = s->first_data_block;
+        if (base == 0 && s->bs == 1024)
+            base = 1;
+        return base + nr + 1;
+    }
+    uint32_t bg = dpb * nr;
+    uint32_t hs = has_super(s, bg);
+    if (s->bs == 1024 && s->first_data_block == 0)
+        hs++;
+    return (uint32_t)((uint64_t)s->first_data_block + (uint64_t)bg * s->bpg + hs);
+}
+
+static int load_gdt(struct ext_sb *s)
+{
+    uint32_t dpb = s->bs / s->desc_size;
+    uint32_t dbc = (s->groups + dpb - 1) / dpb;
+    for (uint32_t i = 0; i < dbc; i++) {
+        uint32_t blk = gd_block_loc(s, i);
+        if (s->dev->read(s->dev, (uint64_t)blk * s->bs, s->gdt + (uint64_t)i * s->bs, s->bs)) {
+                return -1;
+        }
+    }
+    return 0;
+}
+
 int ext_init_sb(struct blkdev *dev, void **sbp)
 {
     uint8_t sb[1024];
-    if (dev->read(dev, 1024, sb, 1024))
+    if (dev->read(dev, 1024, sb, 1024)) {
         return -1;
-    if (rd16(sb + 56) != 0xEF53)
+    }
+    if (rd16(sb + 56) != 0xEF53) {
         return -1;
+    }
 
     struct ext_sb *st = kmalloc(sizeof(struct ext_sb));
-    if (!st)
+    if (!st) {
         return -1;
+    }
 
     st->dev = dev;
     spinlock_init(&st->lock);
@@ -516,6 +660,16 @@ int ext_init_sb(struct blkdev *dev, void **sbp)
     st->compat = rd32(sb + 0x5C);
     st->incompat = rd32(sb + 0x60);
     st->ro_compat = rd32(sb + 0x64);
+    st->cluster_ratio = 1;
+    if (st->ro_compat & EXT_RO_BIGALLOC) {
+        uint32_t lc = rd32(sb + 0x1C);
+        if (lc < log || lc - log > 16) {
+                kfree(st);
+            return -1;
+        }
+        st->cluster_ratio = 1u << (lc - log);
+    }
+    st->first_meta_bg = rd32(sb + 0x104);
 
     uint32_t rev = rd32(sb + 0x4C);
     st->inode_size = (rev >= 1) ? rd16(sb + 0x58) : 128;
@@ -523,12 +677,16 @@ int ext_init_sb(struct blkdev *dev, void **sbp)
         st->inode_size = 128;
 
     if (st->bpg == 0 || st->ipg == 0 || st->inode_size > EXT_INODE_MAX || st->inode_size < 128 ||
-        st->bpg > st->bs * 8 || st->ipg > st->bs * 8) {
+        st->bpg > st->bs * 8 * st->cluster_ratio || st->ipg > st->bs * 8) {
         kfree(st);
         return -1;
     }
-    if ((st->incompat & (EXT_INCOMPAT_META_BG | EXT_INCOMPAT_INLINE_DATA | EXT_INCOMPAT_JOURNAL_DEV)) ||
-        (st->ro_compat & EXT_RO_BIGALLOC)) {
+    if ((st->ro_compat & EXT_RO_BIGALLOC) &&
+        ((st->bpg / st->cluster_ratio) == 0 || st->cluster_ratio > 32768)) {
+        kfree(st);
+        return -1;
+    }
+    if ((st->incompat & EXT_INCOMPAT_JOURNAL_DEV)) {
         con_puts("[EXT] unsupported filesystem features, refusing to mount\n");
         kfree(st);
         return -1;
@@ -560,16 +718,27 @@ int ext_init_sb(struct blkdev *dev, void **sbp)
     }
     ext_csum_init(st, sb);
 
-    uint32_t gdt_bytes = st->groups * st->desc_size;
+    uint32_t dpb = st->bs / st->desc_size;
+    uint32_t dbc = (st->groups + dpb - 1) / dpb;
+    uint64_t gdt_bytes = (uint64_t)dbc * st->bs;
     st->gdt = kmalloc(gdt_bytes);
     if (!st->gdt) {
         kfree(st);
         return -1;
     }
-    if (dev->read(dev, (uint64_t)st->bgdt_block * st->bs, st->gdt, gdt_bytes)) {
+    if (load_gdt(st)) {
         kfree(st->gdt);
         kfree(st);
         return -1;
+    }
+
+    if (st->compat & EXT_COMPAT_HAS_JOURNAL) {
+        ext_journal_replay(st);
+        if (load_gdt(st)) {
+                kfree(st->gdt);
+            kfree(st);
+            return -1;
+        }
     }
 
     *sbp = st;

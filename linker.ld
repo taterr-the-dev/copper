@@ -2,7 +2,7 @@ ENTRY(_start)
 
 SECTIONS
 {
-    . = 1M;
+    . = 0x10000000;
 
     .multiboot ALIGN(8) : {
         *(.multiboot)

@@ -65,6 +65,12 @@ int64_t ext_read(struct fs_file *f, void *out, size_t len)
         to_read = size - pos;
 
     uint8_t *dst = (uint8_t *)out;
+    if (ext_is_inline(in)) {
+        ext_inline_read(s, in, pos, dst, to_read);
+        f->pos += to_read;
+        return (int64_t)to_read;
+    }
+
     size_t bytes_read = 0;
     uint8_t bb[4096];
 
@@ -115,6 +121,12 @@ int64_t ext_write(struct fs_file *f, const void *buf, size_t len)
     uint8_t in[EXT_INODE_MAX];
     if (ext_read_inode(s, ino, in))
         return -EIO;
+
+    if (ext_is_inline(in)) {
+        int r = ext_inline_to_block(s, ino, in);
+        if (r)
+            return r;
+    }
 
     uint64_t size = ext_isize(in);
     uint64_t pos = f->pos;
@@ -203,6 +215,26 @@ int ext_truncate(struct fs_file *f, uint64_t length)
         return -EISDIR;
     if ((mode & EXT_S_IFMT) != EXT_S_IFREG)
         return -EINVAL;
+
+    if (ext_is_inline(in)) {
+        if (length > 60) {
+            int r = ext_inline_to_block(s, p->ino, in);
+            if (r)
+                return r;
+        } else {
+            uint64_t sz = ext_isize(in);
+            if (length < sz)
+                memset(in + 40 + length, 0, 60 - (size_t)length);
+            else if (length > sz && sz < 60)
+                memset(in + 40 + sz, 0, (size_t)(length - sz));
+            ext_set_isize(in, length);
+            if (length == 0)
+                memset(in + 40, 0, 60);
+            ext_write_inode(s, p->ino, in);
+            f->size = length;
+            return 0;
+        }
+    }
 
     uint64_t old = ext_isize(in);
     if (length < old) {

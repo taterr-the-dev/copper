@@ -245,10 +245,6 @@ int vfs_open(const char *p, struct fs_file *f) {
   if (ret == 0) {
     if (f->mode == 0)
       f->mode = 0100644;
-    if (f->uid != 0)
-      f->uid = 0;
-    if (f->gid != 0)
-      f->gid = 0;
   }
   return ret;
 }
@@ -297,6 +293,8 @@ int64_t vfs_write(struct fs_file *f, const void *in, size_t len) {
 int vfs_truncate(struct fs_file *f, uint64_t length) {
     if (!f || !f->ops)
         return -EPERM;
+    if (!vfs_check_perm(f, 2))
+        return -EPERM;
 
     if (f->ops->truncate) {
         return f->ops->truncate(f, length);
@@ -321,10 +319,6 @@ int vfs_readdir(const char *p, int i, struct fs_dirent *d) {
   if (ret == 0) {
     if (d->mode == 0)
       d->mode = d->is_dir ? 0755 : 0644;
-    if (d->uid == 0)
-      d->uid = 0;
-    if (d->gid == 0)
-      d->gid = 0;
   }
 
   return ret;
@@ -398,8 +392,19 @@ int vfs_readlink(const char *path, char *buf, size_t bufsz) {
 }
 
 int vfs_check_perm(struct fs_file *f, int access_mode) {
-  (void)f;
-  (void)access_mode;
-  // TODO implement proper permission checking based on current user
-  return 1;
+  if (!f)
+    return 0;
+  if (!current || current->euid == 0)
+    return 1;
+  uint32_t mode = f->mode & 0777;
+  if (!mode)
+    return 1;
+  uint32_t bits;
+  if (current->euid == f->uid)
+    bits = (mode >> 6) & 7;
+  else if (current->egid == f->gid || current->gid == f->gid)
+    bits = (mode >> 3) & 7;
+  else
+    bits = mode & 7;
+  return (bits & (uint32_t)access_mode) == (uint32_t)access_mode;
 }

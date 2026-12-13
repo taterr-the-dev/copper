@@ -3,7 +3,7 @@
 #include <kernel/types.h>
 #include <kernel/spinlock.h>
 #define TASK_STACK 65536
-#define MAX_PROCS 64
+#define MAX_PROCS 256
 #define USTACK_VA 0x0000700000000000ULL
 #define USTACK_NP 512
 #define T_RUN 1
@@ -56,8 +56,20 @@ struct task {
     uint64_t alt_sp;
     uint64_t alt_size;
     uint32_t alt_flags;
+    uint64_t utime_ticks;
+    uint64_t stime_ticks;
+    uint64_t child_utime_ticks;
+    uint64_t child_stime_ticks;
     uint8_t kill_quiet;
     uint8_t waiting_child;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t euid;
+    uint32_t egid;
+    uint32_t suid;
+    uint32_t sgid;
+    uint32_t rootlen;
+    char root[256];
     uint8_t fpu_raw[512 + 16];
     uint8_t fxs_raw[512 + 16];
 };
@@ -97,7 +109,8 @@ void schedule(void);
 void yield(void);
 void kthread_exit(void);
 void sched_tick(void);
-int wait4(int pid, int *status);
+int wait4(int pid, int *status, int options, uint64_t *utime_out,
+          uint64_t *stime_out);
 void fork_enter(void *f);
 void task_fpu_inherit(int pid);
 void do_exit(int code);

@@ -36,7 +36,8 @@ extern void context_switch(struct task *, struct task *);
 struct task *current = 0;
 spinlock_t sched_lock __attribute__((aligned(64))) = SPINLOCK_INIT;
 static struct task idle_task;
-static uint64_t pid_map = 1;
+#define PID_WORDS (MAX_PROCS / 64)
+static uint64_t pid_map[PID_WORDS] = {1};
 static uint8_t group_nthreads[MAX_PROCS];
 static uint8_t group_exiting[MAX_PROCS];
 static struct ksigaction *sigtab[MAX_PROCS];
@@ -49,8 +50,8 @@ extern void proc_reap_cleanup(int pid);
 static int pid_alloc_locked(void) {
   for (int i = 1; i < MAX_PROCS; i++) {
     int p = ((pid_hint + i - 1) % (MAX_PROCS - 1)) + 1;
-    if (!(pid_map & (1ULL << p))) {
-      pid_map |= 1ULL << p;
+    if (!(pid_map[p >> 6] & (1ULL << (p & 63)))) {
+      pid_map[p >> 6] |= 1ULL << (p & 63);
       pid_hint = p;
       return p;
     }
@@ -60,7 +61,7 @@ static int pid_alloc_locked(void) {
 
 static void pid_free_locked(int pid) {
   if (pid > 0 && pid < MAX_PROCS)
-    pid_map &= ~(1ULL << pid);
+    pid_map[pid >> 6] &= ~(1ULL << (pid & 63));
 }
 
 static void release_mm(void) {
@@ -171,6 +172,20 @@ static int create_task(void (*fn)(void *), void *arg, const char *name, int same
   t->cr3 = 0;
   t->mmap_base = MMAP_BASE;
   t->fsbase = current ? current->fsbase : 0;
+  if (current && current->pid != 0) {
+    t->uid = current->uid;
+    t->gid = current->gid;
+    t->euid = current->euid;
+    t->egid = current->egid;
+    t->suid = current->suid;
+    t->sgid = current->sgid;
+    t->rootlen = current->rootlen;
+    memcpy(t->root, current->root, sizeof(t->root));
+  } else {
+    t->root[0] = '/';
+    t->root[1] = 0;
+    t->rootlen = 1;
+  }
   memcpy(fpu_area(t), fpu_tmpl(), 512);
   t->exit_code = 0;
   t->state = 2;
@@ -415,9 +430,13 @@ void do_exit_group(int code) {
   exit_task((code & 0xff) << 8, 1);
 }
 
-int wait4(int pid, int *status) {
+int wait4(int pid, int *status, int options, uint64_t *utime_out,
+          uint64_t *stime_out) {
+  if (options & ~(1 | 2))
+    return -22;
   uint64_t flags;
   spin_lock_irqsave(&sched_lock, &flags);
+  reap_orphans_locked();
   for (;;) {
     int any = 0;
     struct task *me = group_leader_locked(current);
@@ -431,6 +450,9 @@ int wait4(int pid, int *status) {
             p = p->next;
           p->next = t->next;
           int rpid = t->pid, code = t->exit_code;
+          uint64_t ut = t->utime_ticks, st = t->stime_ticks;
+          me->child_utime_ticks += ut;
+          me->child_stime_ticks += st;
           spin_unlock_irqrestore(&sched_lock, flags);
           kfree(t->stack);
           kfree(t);
@@ -442,6 +464,10 @@ int wait4(int pid, int *status) {
           spin_unlock_irqrestore(&sched_lock, pf);
           if (status)
             *status = code;
+          if (utime_out)
+            *utime_out = ut;
+          if (stime_out)
+            *stime_out = st;
           return rpid;
         }
       }
@@ -450,6 +476,10 @@ int wait4(int pid, int *status) {
     if (!any) {
       spin_unlock_irqrestore(&sched_lock, flags);
       return -10;
+    }
+    if (options & 1) {
+      spin_unlock_irqrestore(&sched_lock, flags);
+      return 0;
     }
     if (signal_interrupt()) {
       spin_unlock_irqrestore(&sched_lock, flags);

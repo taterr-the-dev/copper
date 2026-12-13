@@ -103,7 +103,7 @@ void ext_bitmap_csum_set(struct ext_sb *s, uint8_t *gd, const uint8_t *bmp, int 
 {
     if (!s->csum)
         return;
-    uint32_t len = (inode_bitmap ? s->ipg : s->bpg) / 8;
+    uint32_t len = (inode_bitmap ? s->ipg : (s->bpg / (s->cluster_ratio ? s->cluster_ratio : 1))) / 8;
     uint32_t c = ext_crc32c(s->csum_seed, bmp, len);
     if (inode_bitmap) {
         wr16(gd + 0x1A, c & 0xFFFF);

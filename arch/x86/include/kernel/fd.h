@@ -3,6 +3,7 @@
 
 #include <kernel/types.h>
 #include <kernel/fs.h>
+#include <kernel/proc.h>
 
 #define MAXFD 64
 #define O_NONBLOCK 0x800
@@ -16,7 +17,7 @@ struct fdent {
   int flags;
 };
 
-extern struct fdent fdtables[64][MAXFD];
+extern struct fdent fdtables[MAX_PROCS][MAXFD];
 extern int64_t sys_closefd(int fd);
 extern void close_cloexec_fds(int pid);
 

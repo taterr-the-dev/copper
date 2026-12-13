@@ -131,7 +131,6 @@ int64_t fat_write(struct fs_file *f, const void *buf, size_t len)
     size_t written = 0;
 
     uint32_t cl_size = s->spc * s->bps;
-
     if (ff->first_cl < 2) {
         ff->first_cl = fat_alloc_cl(s);
         if (!ff->first_cl)
@@ -155,7 +154,7 @@ int64_t fat_write(struct fs_file *f, const void *buf, size_t len)
         uint32_t c = ff->first_cl;
         for (uint32_t i = 0; i < cl_idx; i++) {
             uint32_t next = fat_next_cl(s, c);
-            if (next < 2) {
+            if (next < 2 || next >= 0x0FFFFFF8) {
                 next = fat_alloc_cl(s);
                 if (!next)
                     return -ENOSPC;

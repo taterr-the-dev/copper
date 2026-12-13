@@ -55,6 +55,12 @@ void lapic_init(void) {
 }
 
 void lapic_timer_init(void) {
+  extern void arch_tsc_calibrate(uint64_t, uint64_t);
+  extern uint64_t arch_tsc_boot(void);
+  uint32_t lo, hi;
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  uint64_t t0 = ((uint64_t)hi << 32) | lo;
+  arch_tsc_boot();
   outb(0x61, (inb(0x61) & ~0x02) | 0x01);
   outb(0x43, 0xB0);
   outb(0x42, 11931 & 0xFF);
@@ -63,6 +69,9 @@ void lapic_timer_init(void) {
   lapic_write(LAPIC_LVT_TIMER, 0x20);
   lapic_write(LAPIC_TIMER_INIT, 0xFFFFFFFF);
   while (!(inb(0x61) & 0x20));
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  uint64_t t1 = ((uint64_t)hi << 32) | lo;
+  arch_tsc_calibrate(t1 - t0, 10000);
   uint32_t elapsed = 0xFFFFFFFF - lapic_read(LAPIC_TIMER_CURR);
   lapic_write(LAPIC_LVT_TIMER, 0x20020);
   lapic_write(LAPIC_TIMER_INIT, elapsed);

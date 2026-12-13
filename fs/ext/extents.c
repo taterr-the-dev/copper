@@ -176,7 +176,7 @@ static uint32_t new_node_block(struct ext_sb *s, uint8_t *in, uint32_t goal)
 {
     uint32_t nb = ext_alloc_block_goal(s, goal);
     if (nb)
-        ext_inode_add_blocks(s, in, 1);
+        ext_inode_add_blocks(s, in, (int)(s->cluster_ratio ? s->cluster_ratio : 1));
     return nb;
 }
 
@@ -287,7 +287,7 @@ static void fix_keys(struct ext_sb *s, uint32_t ino, uint8_t *in, struct xpath *
 }
 
 static int insert_mapping(struct ext_sb *s, uint32_t ino, uint8_t *in, uint32_t lblock,
-                          uint32_t pblock)
+                          uint32_t pblock, uint32_t len)
 {
     for (int attempt = 0; attempt < 16; attempt++) {
         struct xpath p;
@@ -305,14 +305,14 @@ static int insert_mapping(struct ext_sb *s, uint32_t ino, uint8_t *in, uint32_t 
             struct ext4_extent *pr = EX(leaf, pos - 1);
             uint32_t pl = xlen(pr);
             if (!xunwritten(pr) && pr->ee_block + pl == lblock && xphys(pr) + pl == pblock &&
-                pl < EXT_MAX_LEN) {
-                pr->ee_len = pl + 1;
+                pl + len <= EXT_MAX_LEN) {
+                pr->ee_len = pl + len;
                 if (pos < h->eh_entries) {
                     struct ext4_extent *nx = EX(leaf, pos);
                     uint32_t nl = xlen(nx);
-                    if (!xunwritten(nx) && nx->ee_block == lblock + 1 && xphys(nx) == pblock + 1 &&
-                        pl + 1 + nl <= EXT_MAX_LEN) {
-                        pr->ee_len = pl + 1 + nl;
+                    if (!xunwritten(nx) && nx->ee_block == lblock + len && xphys(nx) == pblock + len &&
+                        pl + len + nl <= EXT_MAX_LEN) {
+                        pr->ee_len = pl + len + nl;
                         memmove(EX(leaf, pos), EX(leaf, pos + 1),
                                 (h->eh_entries - pos - 1) * 12);
                         h->eh_entries--;
@@ -326,12 +326,12 @@ static int insert_mapping(struct ext_sb *s, uint32_t ino, uint8_t *in, uint32_t 
         if (pos < h->eh_entries) {
             struct ext4_extent *nx = EX(leaf, pos);
             uint32_t nl = xlen(nx);
-            if (!xunwritten(nx) && nx->ee_block == lblock + 1 && xphys(nx) == pblock + 1 &&
-                nl < EXT_MAX_LEN) {
+            if (!xunwritten(nx) && nx->ee_block == lblock + len && xphys(nx) == pblock + len &&
+                nl + len <= EXT_MAX_LEN) {
                 nx->ee_block = lblock;
                 nx->ee_start_lo = pblock;
                 nx->ee_start_hi = 0;
-                nx->ee_len = nl + 1;
+                nx->ee_len = nl + len;
                 node_write(s, ino, in, &p, p.depth);
                 if (pos == 0)
                     fix_keys(s, ino, in, &p, lblock);
@@ -343,7 +343,7 @@ static int insert_mapping(struct ext_sb *s, uint32_t ino, uint8_t *in, uint32_t 
             memmove(EX(leaf, pos + 1), EX(leaf, pos), (h->eh_entries - pos) * 12);
             struct ext4_extent *ne = EX(leaf, pos);
             ne->ee_block = lblock;
-            ne->ee_len = 1;
+            ne->ee_len = (uint16_t)len;
             ne->ee_start_lo = pblock;
             ne->ee_start_hi = 0;
             h->eh_entries++;
@@ -362,6 +362,117 @@ static int insert_mapping(struct ext_sb *s, uint32_t ino, uint8_t *in, uint32_t 
     return -1;
 }
 
+static int insert_raw(struct ext_sb *s, uint32_t ino, uint8_t *in, uint32_t lblock,
+                      uint32_t pblock, uint32_t len, int unwritten)
+{
+    for (int attempt = 0; attempt < 16; attempt++) {
+        struct xpath p;
+        if (path_walk(s, in, lblock, &p)) {
+            path_free(&p);
+            return -1;
+        }
+        uint8_t *leaf = p.buf[p.depth];
+        struct ext4_extent_header *h = EH(leaf);
+        int pos = 0;
+        while (pos < h->eh_entries && EX(leaf, pos)->ee_block < lblock)
+            pos++;
+        if (h->eh_entries < h->eh_max) {
+            memmove(EX(leaf, pos + 1), EX(leaf, pos), (h->eh_entries - pos) * 12);
+            struct ext4_extent *ne = EX(leaf, pos);
+            ne->ee_block = lblock;
+            ne->ee_len = (uint16_t)(unwritten ? len + EXT_MAX_LEN : len);
+            ne->ee_start_lo = pblock;
+            ne->ee_start_hi = 0;
+            h->eh_entries++;
+            node_write(s, ino, in, &p, p.depth);
+            if (pos == 0)
+                fix_keys(s, ino, in, &p, lblock);
+            path_free(&p);
+            return 0;
+        }
+        int at_end = pos == h->eh_entries;
+        int r = make_room(s, ino, in, &p, p.depth, lblock, at_end);
+        path_free(&p);
+        if (r)
+            return -1;
+    }
+    return -1;
+}
+
+int ext4_extent_make_written(struct ext_sb *s, uint32_t ino, uint8_t *in, uint32_t lblock)
+{
+    if (!(flags_of(in) & EXT4_EXTENTS_FL))
+        return 0;
+    if (EH(in + 40)->eh_magic != 0xF30A)
+        return 0;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        struct xpath p;
+        if (path_walk(s, in, lblock, &p)) {
+            path_free(&p);
+            return 0;
+        }
+        uint8_t *leaf = p.buf[p.depth];
+        struct ext4_extent_header *h = EH(leaf);
+        int idx = -1;
+        for (int i = 0; i < h->eh_entries; i++) {
+            struct ext4_extent *e = EX(leaf, i);
+            uint32_t len = xlen(e);
+            if (lblock >= e->ee_block && lblock - e->ee_block < len) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) {
+            path_free(&p);
+            return 0;
+        }
+        struct ext4_extent *e = EX(leaf, idx);
+        if (!xunwritten(e)) {
+            uint32_t phys = xphys(e) + (lblock - e->ee_block);
+            path_free(&p);
+            return phys;
+        }
+        uint32_t eb = e->ee_block;
+        uint32_t len = xlen(e);
+        uint32_t phys = xphys(e);
+        uint32_t off = lblock - eb;
+        uint32_t ret = phys + off;
+        e->ee_block = lblock;
+        e->ee_start_lo = ret;
+        e->ee_start_hi = 0;
+        e->ee_len = 1;
+        node_write(s, ino, in, &p, p.depth);
+        if (idx == 0)
+            fix_keys(s, ino, in, &p, lblock);
+        path_free(&p);
+
+        uint32_t head = off;
+        uint32_t hp = phys;
+        uint32_t hb = eb;
+        while (head > 0) {
+            uint32_t chunk = head > 32767 ? 32767 : head;
+            if (insert_raw(s, ino, in, hb, hp, chunk, 1))
+                return 0;
+            hp += chunk;
+            hb += chunk;
+            head -= chunk;
+        }
+        uint32_t tail = len - off - 1;
+        uint32_t tp = ret + 1;
+        uint32_t tb = lblock + 1;
+        while (tail > 0) {
+            uint32_t chunk = tail > 32767 ? 32767 : tail;
+            if (insert_raw(s, ino, in, tb, tp, chunk, 1))
+                return 0;
+            tp += chunk;
+            tb += chunk;
+            tail -= chunk;
+        }
+        return ret;
+    }
+    return 0;
+}
+
 uint32_t ext4_extent_alloc(struct ext_sb *s, uint32_t ino, uint8_t *in, uint32_t lblock)
 {
     if (!(flags_of(in) & EXT4_EXTENTS_FL))
@@ -373,31 +484,80 @@ uint32_t ext4_extent_alloc(struct ext_sb *s, uint32_t ino, uint8_t *in, uint32_t
     uint32_t cur = find_map(s, in, lblock, &unwritten);
     if (cur)
         return cur;
-    if (unwritten)
-        return 0;
+    if (unwritten) {
+        uint32_t got = ext4_extent_make_written(s, ino, in, lblock);
+        if (got)
+            return got;
+    }
 
+    uint32_t ratio = s->cluster_ratio ? s->cluster_ratio : 1;
+    uint32_t lbase = ratio > 1 ? (lblock & ~(ratio - 1)) : lblock;
+    if (ratio > 1 && lblock != lbase) {
+        uint32_t base = find_map(s, in, lbase, 0);
+        if (base) {
+            int ok = 1;
+            for (uint32_t b = lbase; b < lbase + ratio; b++) {
+                uint32_t m = find_map(s, in, b, 0);
+                if (m && m != base + (b - lbase)) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok) {
+                for (uint32_t b = lbase; b < lbase + ratio; b++) {
+                    if (!find_map(s, in, b, 0)) {
+                        if (insert_mapping(s, ino, in, b, base + (b - lbase), 1))
+                            return 0;
+                    }
+                }
+                return base + (lblock - lbase);
+            }
+        }
+    }
     uint32_t goal = 0;
-    if (lblock > 0) {
-        uint32_t prev = find_map(s, in, lblock - 1, 0);
+    if (lbase > 0) {
+        uint32_t prev = find_map(s, in, lbase - 1, 0);
         if (prev)
             goal = prev + 1;
     }
     uint32_t pblock = ext_alloc_block_goal(s, goal);
     if (!pblock)
         return 0;
-    ext_inode_add_blocks(s, in, 1);
-    if (insert_mapping(s, ino, in, lblock, pblock)) {
+    ext_inode_add_blocks(s, in, (int)ratio);
+    if (insert_mapping(s, ino, in, lbase, pblock, ratio)) {
         ext_free_block(s, pblock);
-        ext_inode_add_blocks(s, in, -1);
+        ext_inode_add_blocks(s, in, -(int)ratio);
         return 0;
     }
-    return pblock;
+    if (ratio > 1) {
+        uint8_t zb[4096];
+        memset(zb, 0, sizeof(zb));
+        for (uint32_t i = 0; i < ratio; i++)
+            ext_write_blk(s, pblock + i, zb);
+    }
+    return pblock + (lblock - lbase);
 }
 
-static void free_extent_range(struct ext_sb *s, uint8_t *in, uint32_t phys, uint32_t len)
+static void free_extent_range(struct ext_sb *s, uint8_t *in, uint32_t phys, uint32_t len,
+                              int whole)
 {
     if (!phys || !len)
         return;
+    uint32_t ratio = s->cluster_ratio ? s->cluster_ratio : 1;
+    if (ratio > 1) {
+        uint64_t fb = s->first_data_block;
+        uint64_t a = phys, b = (uint64_t)phys + len;
+        uint64_t first = whole ? (a - fb) / ratio : (a - fb + ratio - 1) / ratio;
+        uint64_t last = (b - fb + ratio - 1) / ratio;
+        if (last < first)
+            last = first;
+        uint64_t count = last - first;
+        if (count) {
+            ext_free_range(s, (uint32_t)(fb + first * ratio), (uint32_t)(count * ratio));
+            ext_inode_add_blocks(s, in, -(int)(count * ratio));
+        }
+        return;
+    }
     ext_free_range(s, phys, len);
     ext_inode_add_blocks(s, in, -(int)len);
 }
@@ -411,14 +571,14 @@ static void free_subtree(struct ext_sb *s, uint8_t *in, uint32_t blk, int depth)
         struct ext4_extent_header *h = EH(buf);
         for (int i = 0; i < h->eh_entries; i++) {
             if (depth == 0)
-                free_extent_range(s, in, xphys(EX(buf, i)), xlen(EX(buf, i)));
+                free_extent_range(s, in, xphys(EX(buf, i)), xlen(EX(buf, i)), 1);
             else
                 free_subtree(s, in, ichild(EI(buf, i)), depth - 1);
         }
     }
     kfree(buf);
     ext_free_block(s, blk);
-    ext_inode_add_blocks(s, in, -1);
+    ext_inode_add_blocks(s, in, -(int)(s->cluster_ratio ? s->cluster_ratio : 1));
 }
 
 static int trunc_node(struct ext_sb *s, uint32_t ino, uint8_t *in, uint8_t *node, uint32_t keep)
@@ -431,12 +591,12 @@ static int trunc_node(struct ext_sb *s, uint32_t ino, uint8_t *in, uint8_t *node
             struct ext4_extent *e = EX(node, i);
             uint32_t len = xlen(e);
             if (e->ee_block >= keep) {
-                free_extent_range(s, in, xphys(e), len);
+                free_extent_range(s, in, xphys(e), len, 1);
                 memmove(EX(node, i), EX(node, i + 1), (h->eh_entries - i - 1) * 12);
                 h->eh_entries--;
             } else if (e->ee_block + len > keep) {
                 uint32_t nl = keep - e->ee_block;
-                free_extent_range(s, in, xphys(e) + nl, len - nl);
+                free_extent_range(s, in, xphys(e) + nl, len - nl, 0);
                 e->ee_len = nl + (xunwritten(e) ? EXT_MAX_LEN : 0);
             }
         }
@@ -464,7 +624,7 @@ static int trunc_node(struct ext_sb *s, uint32_t ino, uint8_t *in, uint8_t *node
             if (rem == 0) {
                 kfree(cb);
                 ext_free_block(s, child);
-                ext_inode_add_blocks(s, in, -1);
+                ext_inode_add_blocks(s, in, -(int)(s->cluster_ratio ? s->cluster_ratio : 1));
                 memmove(EI(node, i), EI(node, i + 1), (h->eh_entries - i - 1) * 12);
                 h->eh_entries--;
                 continue;

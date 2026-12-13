@@ -29,6 +29,7 @@
 #define EXT_BG_ITABLE_ZEROED 0x4
 
 #define EXT4_EXTENTS_FL 0x00080000
+#define EXT4_INLINE_DATA_FL 0x10000000
 #define EXT_INDEX_FL 0x00001000
 
 #define EXT_S_IFMT 0xF000
@@ -56,6 +57,8 @@ struct ext_sb {
     uint32_t reserved_gdt;
     uint32_t itb_per_group;
     uint32_t csum_seed;
+    uint32_t cluster_ratio;
+    uint32_t first_meta_bg;
     uint16_t extra_isize;
     int csum;
     int gdt_csum;
@@ -104,11 +107,17 @@ static inline void ext_set_isize(uint8_t *in, uint64_t v)
         ext_wr32(in + 0x6C, (uint32_t)(v >> 32));
 }
 
+static inline int ext_is_inline(const uint8_t *in)
+{
+    return (ext_rd32(in + 32) & EXT4_INLINE_DATA_FL) != 0;
+}
+
 int ext_inode_is_fast_symlink(struct ext_sb *s, const uint8_t *in);
 void ext_free_acl_block(struct ext_sb *s, const uint8_t *in);
 void ext_xattr_blk_csum_set(struct ext_sb *s, uint32_t blk, uint8_t *buf);
 
 int ext_init_sb(struct blkdev *dev, void **sbp);
+void ext_journal_replay(struct ext_sb *s);
 
 int rb(struct ext_sb *s, uint64_t o, void *b, size_t l);
 int wb(struct ext_sb *s, uint64_t o, const void *b, size_t l);
@@ -131,6 +140,9 @@ void ext_inode_add_blocks(struct ext_sb *s, uint8_t *in, int delta);
 uint32_t ext_resolve(struct ext_sb *s, const char *path);
 uint32_t ext_resolve_with_symlinks(struct ext_sb *s, const char *path, int depth);
 int ext_read_link_target(struct ext_sb *s, uint32_t ino, uint8_t *in, char *out, size_t max);
+int ext_inline_to_block(struct ext_sb *s, uint32_t ino, uint8_t *in);
+uint32_t ext_inline_size(const struct ext_sb *s, const uint8_t *in);
+void ext_inline_read(const struct ext_sb *s, const uint8_t *in, uint64_t pos, void *out, size_t len);
 
 int ext_write_ext_blk(struct ext_sb *s, uint32_t ino, const uint8_t *in, uint32_t blk, uint8_t *buf);
 int ext_write_dir_blk(struct ext_sb *s, uint32_t ino, const uint8_t *in, uint32_t blk, uint8_t *buf);

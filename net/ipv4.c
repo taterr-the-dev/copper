@@ -8,8 +8,8 @@
 #ifdef CONFIG_NET
 extern void put_u64(uint64_t v);
 uint32_t my_ip = 0x0F02000A;
-static uint32_t my_mask = 0xFFFFFF00;
-static uint32_t my_gw = 0xC0A80101;
+uint32_t my_mask = 0xFFFFFF00;
+uint32_t my_gw = 0xC0A80101;
 uint8_t my_mac[6];
 
 struct udp_packet {
@@ -19,6 +19,7 @@ struct udp_packet {
   int len;
   uint8_t data[1500];
   struct udp_packet *next;
+  int in_use;
 };
 DEFINE_SPINLOCK(udp_lock);
 static struct udp_packet *udp_queue_head = NULL;
@@ -174,9 +175,20 @@ void netif_rx_packet(uint8_t *pkt, int len) {
 
       uint64_t uflags;
       spin_lock_irqsave(&udp_lock, &uflags);
-      struct udp_packet *p = &udp_pool[udp_pool_idx];
-      udp_pool_idx = (udp_pool_idx + 1) % MAX_UDP_PACKETS;
-
+      struct udp_packet *p = NULL;
+      for (int i = 0; i < MAX_UDP_PACKETS; i++) {
+        int idx = (udp_pool_idx + i) % MAX_UDP_PACKETS;
+        if (!udp_pool[idx].in_use) {
+          p = &udp_pool[idx];
+          udp_pool_idx = (idx + 1) % MAX_UDP_PACKETS;
+          break;
+        }
+      }
+      if (!p) {
+        spin_unlock_irqrestore(&udp_lock, uflags);
+        return;
+      }
+      p->in_use = 1;
       p->src_ip = *(uint32_t *)(pkt + 26);
       p->src_port = src_port;
       p->dst_port = dst_port;
@@ -217,6 +229,12 @@ int net_send_udp(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
     return -1;
 
   uint8_t dst_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  extern int arp_resolve(uint32_t ip, uint8_t *out_mac);
+  uint32_t next_hop = dst_ip;
+  if ((dst_ip & my_mask) != (my_ip & my_mask))
+    next_hop = my_gw;
+  if (dst_ip != 0xFFFFFFFF && next_hop != 0)
+    arp_resolve(next_hop, dst_mac);
   memcpy(pkt, dst_mac, 6);
   memcpy(pkt + 6, my_mac, 6);
   pkt[12] = 0x08;
@@ -283,6 +301,30 @@ struct udp_packet *net_recv_udp(uint16_t port) {
   }
   spin_unlock_irqrestore(&udp_lock, flags);
   return curr;
+}
+
+int net_udp_pending(uint16_t port) {
+  uint64_t flags;
+  int found = 0;
+  spin_lock_irqsave(&udp_lock, &flags);
+  for (struct udp_packet *p = udp_queue_head; p; p = p->next) {
+    if (p->dst_port == port) {
+      found = 1;
+      break;
+    }
+  }
+  spin_unlock_irqrestore(&udp_lock, flags);
+  return found;
+}
+
+void net_free_udp(struct udp_packet *p) {
+  if (!p)
+    return;
+  uint64_t flags;
+  spin_lock_irqsave(&udp_lock, &flags);
+  p->in_use = 0;
+  p->next = NULL;
+  spin_unlock_irqrestore(&udp_lock, flags);
 }
 
 void net_init() {
