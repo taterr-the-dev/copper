@@ -10,6 +10,11 @@
 #include <kernel/vm.h>
 #endif
 #include <kernel/acpi.h>
+#include <kernel/percpu.h>
+#include <kernel/smp.h>
+#ifdef CONFIG_LAPIC
+#include <kernel/lapic.h>
+#endif
 
 extern void timer_tick(void);
 extern void keyboard_irq(void);
@@ -72,6 +77,22 @@ static void deliver_user_exception(struct int_frame *f) {
 }
 
 void isr_handler(struct int_frame *f) {
+  if (f->int_no >= 240) {
+    struct percpu *pc = this_cpu();
+    if (f->int_no == IPI_VEC_PING) {
+      __atomic_fetch_add(&pc->ipi_rx, 1, __ATOMIC_ACQ_REL);
+    } else if (f->int_no == IPI_VEC_RESCHED) {
+      __atomic_fetch_add(&pc->resched, 1, __ATOMIC_ACQ_REL);
+      __atomic_store_n(&pc->need_resched, 1, __ATOMIC_RELEASE);
+    } else if (f->int_no == IPI_VEC_TLB) {
+      tlb_service_pending();
+    }
+#ifdef CONFIG_LAPIC
+    lapic_send_eoi();
+#endif
+    return;
+  }
+
   if (f->int_no < 32) {
 #ifdef CONFIG_SCHED
     if (f->int_no == 14 && current) {
@@ -178,6 +199,17 @@ void isr_handler(struct int_frame *f) {
 #ifdef CONFIG_SCHED
   if ((f->cs & 3) == 3 && current) {
     deliver_signals(f);
+  }
+#endif
+}
+
+void sched_preempt_check(void) {
+#ifdef CONFIG_SCHED
+  struct percpu *pc = this_cpu();
+  if (pc && current &&
+      __atomic_exchange_n(&pc->need_resched, 0, __ATOMIC_ACQ_REL)) {
+    __atomic_fetch_add(&pc->preempts, 1, __ATOMIC_RELAXED);
+    schedule();
   }
 #endif
 }

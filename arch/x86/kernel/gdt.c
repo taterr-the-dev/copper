@@ -20,8 +20,6 @@ struct gdtp {
     uint64_t base;
 } __attribute__((packed));
 
-#define MAX_CPUS 16
-
 static struct tss percpu_tss[MAX_CPUS];
 static uint8_t percpu_int_stack[MAX_CPUS][16384] __attribute__((aligned(16)));
 static uint64_t percpu_gdt[MAX_CPUS][8];
@@ -60,6 +58,11 @@ void gdt_init_cpu(uint32_t cpu_id) {
     my_gp->base = (uint64_t)my_gdt;
 
     __asm__ volatile("lgdt %0" ::"m"(*my_gp));
+    __asm__ volatile("pushq $0x08\n"
+                     "leaq 1f(%%rip), %%rax\n"
+                     "pushq %%rax\n"
+                     "lretq\n"
+                     "1:\n" ::: "rax", "memory");
     __asm__ volatile(
         "mov $0x10,%%ax; mov %%ax,%%ds; mov %%ax,%%es; mov %%ax,%%ss" ::
         : "rax");
@@ -78,18 +81,13 @@ void gdt_init(void) {
 }
 
 void gdt_set_kernel_stack(uint64_t rsp0) {
-    uint32_t id = lapic ? (lapic[0x20 >> 2] >> 24) : 0;
-    uint32_t cpu = 0;
-    for (uint32_t i = 0; i < (uint32_t)acpi.cpu_count && i < MAX_CPUS; i++) {
-        if (acpi.cpu_apic_ids[i] == id) {
-            cpu = i;
-            break;
-        }
-    }
-    percpu_tss[cpu].rsp0 = rsp0;
+    struct percpu *pc = this_cpu();
+    struct tss *t = pc ? (struct tss *)pc->tss_ptr : 0;
+    if (t)
+        t->rsp0 = rsp0;
 }
 
 uint64_t gdt_get_ap_stack(uint32_t cpu_id) {
-    if (cpu_id >= 16) return 0;
+    if (cpu_id >= MAX_CPUS) return 0;
     return (uint64_t)&percpu_int_stack[cpu_id][16384];
 }

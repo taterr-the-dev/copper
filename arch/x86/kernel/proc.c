@@ -1,8 +1,8 @@
 #include <autoconf.h>
 #include <kernel/interrupts.h>
+#include <kernel/smp.h>
 #ifdef CONFIG_SCHED
 #include <kernel/proc.h>
-extern uint64_t current_kstack;
 #include <kernel/console.h>
 #include <kernel/gdt.h>
 #include <kernel/kmalloc.h>
@@ -33,9 +33,8 @@ static inline void fpu_load(struct task *t) {
   __asm__ volatile("fxrstor (%0)" ::"r"(fpu_area(t)) : "memory");
 }
 extern void context_switch(struct task *, struct task *);
-struct task *current = 0;
 spinlock_t sched_lock __attribute__((aligned(64))) = SPINLOCK_INIT;
-static struct task idle_task;
+static struct task idle_tasks[MAX_CPUS];
 #define PID_WORDS (MAX_PROCS / 64)
 static uint64_t pid_map[PID_WORDS] = {1};
 static uint8_t group_nthreads[MAX_PROCS];
@@ -69,6 +68,8 @@ static void release_mm(void) {
   if (!cr3 || cr3 == boot_cr3)
     return;
   current->cr3 = 0;
+  __atomic_store_n(&this_cpu()->active_cr3, boot_cr3 & ~0xFFFULL,
+                   __ATOMIC_RELEASE);
   __asm__ volatile("mov %0,%%cr3" ::"r"(boot_cr3) : "memory");
   vm_free_as((uint64_t *)cr3);
 }
@@ -86,7 +87,7 @@ static void reap_orphans_locked(void) {
   while (t != current) {
     struct task *nx = t->next;
     int leader = (t->pid == t->tgid);
-    if (t != &idle_task && t->state == T_DEAD && t->parent == 0 &&
+    if (t->pid != 0 && t->state == T_DEAD && t->parent == 0 &&
         (!leader || group_nthreads[t->pid] == 0)) {
       prev->next = nx;
       if (leader) {
@@ -111,16 +112,49 @@ static void orphan_children_locked(struct task *dead) {
   }
 }
 
+void sched_init_cpu(uint32_t cpu) {
+  if (cpu >= MAX_CPUS)
+    return;
+  struct percpu *pc = percpu_get_area(cpu);
+  if (!pc)
+    return;
+  struct task *t = &idle_tasks[cpu];
+  if (pc->idle == t && t->kstack_top)
+    return;
+  memset(t, 0, sizeof *t);
+  if (cpu == 0) {
+    t->kstack_top = (uint64_t)stack_top;
+  } else {
+    uint8_t *s = kmalloc(TASK_STACK);
+    if (!s)
+      return;
+    t->stack = s;
+    t->kstack_top = (uint64_t)(s + TASK_STACK);
+  }
+  t->pid = 0;
+  t->tgid = 0;
+  t->state = T_RUN;
+  t->on_cpu = cpu + 1;
+  memcpy(t->name, "idle", 5);
+  memcpy(fpu_area(t), fpu_tmpl(), 512);
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  if (cpu == 0) {
+    t->next = t;
+  } else {
+    t->next = idle_tasks[0].next;
+    idle_tasks[0].next = t;
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  pc->idle = t;
+  percpu_set_current(t);
+  pc->kernel_stack = t->kstack_top;
+  gdt_set_kernel_stack(t->kstack_top);
+}
+
 void scheduler_init(void) {
-  idle_task.kstack_top = (uint64_t)stack_top;
-  idle_task.pid = 0;
-  idle_task.state = 1;
-  idle_task.next = &idle_task;
-  memcpy(idle_task.name, "idle", 5);
   __asm__ volatile("fxsave (%0)" ::"r"(fpu_tmpl()) : "memory");
-  memcpy(fpu_area(&idle_task), fpu_tmpl(), 512);
-  current = &idle_task;
-  current_kstack = idle_task.kstack_top;
+  sched_init_cpu(0);
 }
 static struct task *group_leader_locked(struct task *t) {
   struct task *x = t;
@@ -220,6 +254,7 @@ static int create_task(void (*fn)(void *), void *arg, const char *name, int same
   t->next = current->next;
   current->next = t;
   spin_unlock_irqrestore(&sched_lock, flags);
+  sched_kick_idle();
   return pid;
 }
 
@@ -245,40 +280,60 @@ void task_fpu_inherit(int pid) {
   } while (t != start);
   spin_unlock_irqrestore(&sched_lock, flags);
 }
+void sched_finish_switch(void) {
+  struct percpu *pc = this_cpu();
+  struct task *prev = pc->switch_prev;
+  if (!prev)
+    return;
+  pc->switch_prev = 0;
+  if (prev->pid != 0) {
+    uint64_t flags;
+    spin_lock_irqsave(&sched_lock, &flags);
+    prev->on_cpu = 0;
+    spin_unlock_irqrestore(&sched_lock, flags);
+  }
+}
+
 void schedule(void) {
   if (!current)
     return;
+  uint32_t mycpu = this_cpu()->cpu_id;
   uint64_t flags;
   spin_lock_irqsave(&sched_lock, &flags);
   struct task *start = current->next, *n = start, *best = 0;
   do {
     if (n != current && (n->state == T_READY || n->state == T_RUN)) {
-      best = n;
-      break;
+      if (n->on_cpu == 0 ||
+          (n->pid == 0 && n->on_cpu == mycpu + 1)) {
+        best = n;
+        break;
+      }
     }
     n = n->next;
   } while (n != start);
   if (best) {
 #ifdef CONFIG_VM
     uint64_t c = best->cr3 ? best->cr3 : boot_cr3;
+    __atomic_store_n(&this_cpu()->active_cr3, c & ~0xFFFULL,
+                     __ATOMIC_RELEASE);
     __asm__ volatile("mov %0,%%cr3" ::"r"(c));
     __asm__ volatile("wrmsr" ::"c"(0xC0000100),
                      "a"((uint32_t)(best->fsbase & 0xFFFFFFFF)),
                      "d"((uint32_t)(best->fsbase >> 32)));
 #endif
-#ifdef CONFIG_TASK_TSS
-    gdt_set_kernel_stack(n->kstack_top);
-#endif
-    current_kstack = best->kstack_top;
-    __asm__ volatile("wrmsr" ::"c"(0xC0000100),
-                     "a"((uint32_t)(best->fsbase & 0xFFFFFFFF)),
-                     "d"((uint32_t)(best->fsbase >> 32)));
+    gdt_set_kernel_stack(best->kstack_top);
+    percpu_set_kernel_stack(best->kstack_top);
     struct task *p = current;
-    current = best;
+    best->on_cpu = mycpu + 1;
+    if (p->state == T_RUN)
+      p->state = T_READY;
+    this_cpu()->switch_prev = p;
+    percpu_set_current(best);
     fpu_save(p);
     fpu_load(best);
     spin_unlock(&sched_lock);
     context_switch(p, best);
+    sched_finish_switch();
     irq_restore(flags);
     return;
   }
@@ -298,20 +353,33 @@ void kthread_exit(void) {
   spin_lock_irqsave(&sched_lock, &flags);
   struct task *dead = current;
   dead->state = 3;
+  dead->on_cpu = 0;
   struct task *p = dead;
   while (p->next != dead)
     p = p->next;
   struct task *nx = dead->next;
   p->next = nx;
   pid_free_locked(dead->pid);
-  current = nx;
-  fpu_load(nx);
-  spin_unlock(&sched_lock);
-  context_switch(dead, nx);
+  spin_unlock_irqrestore(&sched_lock, flags);
   for (;;)
-    ;
+    schedule();
 }
 #endif
+
+void sched_kick_idle(void) {
+  uint32_t me = this_cpu()->cpu_id;
+  uint64_t mask = __atomic_load_n(&smp_online_mask, __ATOMIC_ACQUIRE) &
+                  ~(1ULL << me);
+  for (uint32_t c = 0; c < MAX_CPUS; c++) {
+    if (!(mask & (1ULL << c)))
+      continue;
+    struct percpu *pc = percpu_get_area(c);
+    if (!pc || !pc->idle)
+      continue;
+    if (percpu_current_ptr(pc) == pc->idle)
+      smp_send_ipi(c, IPI_VEC_RESCHED);
+  }
+}
 
 static void kill_others_locked(struct task *me, int quiet) {
   struct task *t = me->next;
@@ -544,6 +612,8 @@ int futex_wake_key(uint64_t cr3, uint64_t addr, int n, uint32_t bitset) {
     t = t->next;
   } while (t != start);
   spin_unlock_irqrestore(&sched_lock, flags);
+  if (woken)
+    sched_kick_idle();
   return woken;
 }
 
@@ -646,6 +716,8 @@ int futex_op(uint32_t *uaddr, int op, uint32_t val, uint64_t timeout, uint32_t *
       t = t->next;
     } while (t != start);
     spin_unlock_irqrestore(&sched_lock, flags);
+    if (woken)
+      sched_kick_idle();
     return woken + moved;
   }
   default:
@@ -729,6 +801,7 @@ void send_signal(int pid, int sig) {
     } while (t != start);
   }
   spin_unlock_irqrestore(&sched_lock, flags);
+  sched_kick_idle();
 }
 
 int proc_group_post(int tgid, int sig) {
@@ -746,6 +819,8 @@ int proc_group_post(int tgid, int sig) {
     t = t->next;
   } while (t != start);
   spin_unlock_irqrestore(&sched_lock, flags);
+  if (ret == 0)
+    sched_kick_idle();
   return ret;
 }
 
@@ -765,6 +840,7 @@ int proc_kill(int pid, int sig) {
     t = t->next;
   } while (t != start);
   spin_unlock_irqrestore(&sched_lock, flags);
+  sched_kick_idle();
   return 0;
 }
 
@@ -788,6 +864,8 @@ int proc_tgkill(int tgid, int tid, int sig) {
     t = t->next;
   } while (t != start);
   spin_unlock_irqrestore(&sched_lock, flags);
+  if (ret == 0)
+    sched_kick_idle();
   return ret;
 }
 
@@ -865,6 +943,7 @@ static void task_wake_if_blocked(struct task *t) {
   if (t && t->state == T_BLOCKED)
     t->state = T_READY;
   spin_unlock_irqrestore(&sched_lock, flags);
+  sched_kick_idle();
 }
 
 static int setup_frame(struct uregs *u, int sig, struct ksigaction *sa) {

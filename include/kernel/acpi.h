@@ -2,6 +2,7 @@
 #define _KERNEL_ACPI_H
 
 #include <kernel/types.h>
+#include <kernel/percpu.h>
 
 struct acpi_sdt_header {
     char signature[4];
@@ -112,7 +113,7 @@ struct acpi_fadt {
     uint32_t flags;
 } __attribute__((packed));
 
-#define ACPI_MAX_CPUS 64
+#define ACPI_MAX_CPUS MAX_CPUS
 #define ACPI_MAX_IOAPICS 8
 
 struct acpi_info {

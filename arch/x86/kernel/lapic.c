@@ -26,6 +26,7 @@
 extern void put_u64(uint64_t v);
 
 volatile uint32_t *lapic = NULL;
+uint32_t lapic_timer_period = 0;
 
 static inline uint32_t lapic_read(uint32_t reg) {
   return lapic[reg >> 2];
@@ -73,13 +74,40 @@ void lapic_timer_init(void) {
   uint64_t t1 = ((uint64_t)hi << 32) | lo;
   arch_tsc_calibrate(t1 - t0, 10000);
   uint32_t elapsed = 0xFFFFFFFF - lapic_read(LAPIC_TIMER_CURR);
+  lapic_timer_period = elapsed;
   lapic_write(LAPIC_LVT_TIMER, 0x20020);
   lapic_write(LAPIC_TIMER_INIT, elapsed);
   con_puts("[LAPIC] Timer calibrated and started.\n");
 }
 
+void lapic_timer_start_ap(void) {
+  if (!lapic || !lapic_timer_period)
+    return;
+  lapic_write(LAPIC_TIMER_DIV, 0x03);
+  lapic_write(LAPIC_LVT_TIMER, 0x20020);
+  lapic_write(LAPIC_TIMER_INIT, lapic_timer_period);
+}
+
 void lapic_send_eoi(void) {
   if (lapic) {
     lapic_write(LAPIC_EOI, 0);
+  }
+}
+
+uint32_t lapic_id(void) {
+  if (!lapic)
+    return 0;
+  return lapic_read(LAPIC_ID) >> 24;
+}
+
+void lapic_send_ipi(uint32_t apic_id, uint8_t vector) {
+  if (!lapic)
+    return;
+  lapic_write(0x310, apic_id << 24);
+  lapic_write(0x300, (uint32_t)vector | 0x4000);
+  for (uint32_t i = 0; i < 100000; i++) {
+    if (!(lapic_read(0x300) & (1u << 12)))
+      return;
+    __asm__ volatile("pause");
   }
 }

@@ -61,6 +61,12 @@ ISR_NOERR 44
 ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
+.global isr240
+.global isr241
+.global isr242
+ISR_NOERR 240
+ISR_NOERR 241
+ISR_NOERR 242
 
 isr_common:
     push %rax
@@ -80,6 +86,7 @@ isr_common:
     push %r15
     mov %rsp, %rdi
     call isr_handler
+    call sched_preempt_check
     pop %r15
     pop %r14
     pop %r13

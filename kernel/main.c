@@ -318,10 +318,12 @@ void kernel_main(uint32_t magic, uint32_t mboot_ptr) {
   }
 #endif
 	pci_init();
+#ifdef CONFIG_SCHED
+  scheduler_init();
+#endif
     extern void smp_init(void);
     smp_init();
 #ifdef CONFIG_SCHED
-  scheduler_init();
   extern void demo_a(void *), demo_b(void *);
   con_puts("[OK] Scheduler online (threads A/B).\n");
 #endif

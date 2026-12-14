@@ -18,6 +18,7 @@ context_switch:
     ret
 .global kthread_trampoline
 kthread_trampoline:
+    call sched_finish_switch
     sti                   # re-enable IRQs for a fresh thread
     mov %r13, %rdi        # arg
     call *%r12            # fn(arg)

@@ -4,6 +4,7 @@
 #include <kernel/pmm.h>
 #include <kernel/string.h>
 #include <kernel/vm.h>
+#include <kernel/smp.h>
 #define PTE_P 0x1
 #define MASK 0x000FFFFFFFFFF000ULL
 #define PTE_COW 0x200ULL
@@ -14,9 +15,29 @@ extern void put_u64(uint64_t v);
 
 uint64_t boot_cr3 = 0;
 spinlock_t vm_lock __attribute__((aligned(64))) = SPINLOCK_INIT;
+#define PT_LOCK_BUCKETS 64
+static spinlock_t pt_locks[PT_LOCK_BUCKETS] __attribute__((aligned(64)));
+
+static inline uint32_t pt_bucket(uint64_t cr3) {
+  uint64_t h = (cr3 >> 12) * 0x9E3779B97F4A7C15ULL;
+  return (uint32_t)(h >> 32) & (PT_LOCK_BUCKETS - 1);
+}
+
+static inline uint64_t pt_lock_irqsave(uint64_t cr3) {
+  uint64_t flags;
+  spin_lock_irqsave(&pt_locks[pt_bucket(cr3)], &flags);
+  return flags;
+}
+
+static inline void pt_unlock_irqrestore(uint64_t cr3, uint64_t flags) {
+  spin_unlock_irqrestore(&pt_locks[pt_bucket(cr3)], flags);
+}
+
 void vm_init(void) {
   __asm__ volatile("mov %%cr3,%0" : "=r"(boot_cr3));
   spinlock_init(&vm_lock);
+  for (int i = 0; i < PT_LOCK_BUCKETS; i++)
+    spinlock_init(&pt_locks[i]);
 }
 static uint64_t *alloc_table(void) {
   uint64_t f = pmm_alloc();
@@ -26,7 +47,7 @@ static uint64_t *alloc_table(void) {
 }
 
 static int map_nolock(uint64_t *p4, uint64_t va, uint64_t pa, uint64_t fl,
-                      int only_if_absent) {
+                      int only_if_absent, uint64_t *old_out) {
   int i4 = (va >> 39) & 511, i3 = (va >> 30) & 511, i2 = (va >> 21) & 511,
       i1 = (va >> 12) & 511;
   if (!(p4[i4] & PTE_P)) {
@@ -66,25 +87,35 @@ static int map_nolock(uint64_t *p4, uint64_t va, uint64_t pa, uint64_t fl,
     return 0;
   uint64_t old = p1[i1];
   p1[i1] = pa | fl;
-  if ((old & PTE_P) && (old & 0x4) && (old & MASK) != (pa & MASK))
-    pmm_free(old & MASK);
+  if ((old & PTE_P) && (old & 0x4) && (old & MASK) != (pa & MASK)) {
+    if (old_out)
+      *old_out = old & MASK;
+    else
+      pmm_free(old & MASK);
+  }
   return 1;
 }
 int vm_map_chk(uint64_t *p4, uint64_t va, uint64_t pa, uint64_t fl) {
-  uint64_t flags;
-  spin_lock_irqsave(&vm_lock, &flags);
-  int r = map_nolock(p4, va, pa, fl, 0);
-  spin_unlock_irqrestore(&vm_lock, flags);
+  uint64_t old = 0;
+  uint64_t flags = pt_lock_irqsave((uint64_t)p4);
+  int r = map_nolock(p4, va, pa, fl, 0, &old);
+  pt_unlock_irqrestore((uint64_t)p4, flags);
+  if (r > 0) {
+    tlb_shootdown((uint64_t)p4, va);
+    if (old)
+      pmm_free(old);
+  }
   return r < 0 ? -1 : 0;
 }
 void vm_map(uint64_t *p4, uint64_t va, uint64_t pa, uint64_t fl) {
   vm_map_chk(p4, va, pa, fl);
 }
 int vm_map_if_absent(uint64_t *p4, uint64_t va, uint64_t pa, uint64_t fl) {
-  uint64_t flags;
-  spin_lock_irqsave(&vm_lock, &flags);
-  int r = map_nolock(p4, va, pa, fl, 1);
-  spin_unlock_irqrestore(&vm_lock, flags);
+  uint64_t flags = pt_lock_irqsave((uint64_t)p4);
+  int r = map_nolock(p4, va, pa, fl, 1, 0);
+  pt_unlock_irqrestore((uint64_t)p4, flags);
+  if (r > 0)
+    tlb_shootdown((uint64_t)p4, va);
   return r;
 }
 void vm_map_kernel_shared(uint64_t va, uint64_t pa, uint64_t fl) {
@@ -93,7 +124,7 @@ void vm_map_kernel_shared(uint64_t va, uint64_t pa, uint64_t fl) {
   uint64_t *p4 = (uint64_t *)boot_cr3;
   if (!(p4[KSHARED_IDX] & PTE_P))
     p4[KSHARED_IDX] = (uint64_t)alloc_table() | 0x03;
-  map_nolock(p4, va, pa, fl, 0);
+  map_nolock(p4, va, pa, fl, 0, 0);
   spin_unlock_irqrestore(&vm_lock, flags);
 }
 
@@ -126,10 +157,10 @@ static void free_as_nolock(uint64_t *p4) {
 void vm_free_as(uint64_t *p4) {
   if (!p4 || (uint64_t)p4 == boot_cr3)
     return;
-  uint64_t flags;
-  spin_lock_irqsave(&vm_lock, &flags);
+  tlb_shootdown((uint64_t)p4, TLB_SHOOT_ALL);
+  uint64_t flags = pt_lock_irqsave((uint64_t)p4);
   free_as_nolock(p4);
-  spin_unlock_irqrestore(&vm_lock, flags);
+  pt_unlock_irqrestore((uint64_t)p4, flags);
 }
 
 uint64_t *vm_new_as(void) {
@@ -233,11 +264,12 @@ fail:
 }
 
 uint64_t *vm_clone_as(uint64_t *src) {
-  uint64_t flags;
-  spin_lock_irqsave(&vm_lock, &flags);
+  uint64_t flags = pt_lock_irqsave((uint64_t)src);
   uint64_t *p4 = clone_nolock(src);
-  spin_unlock_irqrestore(&vm_lock, flags);
+  pt_unlock_irqrestore((uint64_t)src, flags);
   __asm__ volatile("mov %0, %%cr3" ::"r"(src) : "memory");
+  if (p4)
+    tlb_shootdown((uint64_t)src, TLB_SHOOT_ALL);
   return p4;
 }
 
@@ -297,28 +329,35 @@ static int cow_nolock(uint64_t *cr3, uint64_t va) {
   }
 
   uint64_t oldpg = p1e & MASK;
-  if (pmm_refcount(oldpg) <= 1) {
+  int claim = pmm_cow_claim(oldpg);
+  if (claim < 0) {
+    return 0;
+  }
+  if (claim == 1) {
     p1[p1_idx] = (p1e & ~PTE_COW) | 0x02;
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
     return 1;
   }
   uint64_t newpg = pmm_alloc();
   if (!newpg) {
+    pmm_cow_release(oldpg);
     return -1;
   }
 
   memcpy((void *)newpg, (void *)oldpg, 4096);
   p1[p1_idx] = newpg | ((p1e & 0xFFF) & ~PTE_COW) | 0x02;
+  pmm_cow_release(oldpg);
   pmm_free(oldpg);
   __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
   return 1;
 }
 
 int vm_cow_handle(uint64_t *cr3, uint64_t va) {
-  uint64_t flags;
-  spin_lock_irqsave(&vm_lock, &flags);
+  uint64_t flags = pt_lock_irqsave((uint64_t)cr3);
   int r = cow_nolock(cr3, va);
-  spin_unlock_irqrestore(&vm_lock, flags);
+  pt_unlock_irqrestore((uint64_t)cr3, flags);
+  if (r > 0)
+    tlb_shootdown((uint64_t)cr3, va & ~0xFFFULL);
   return r;
 }
 
@@ -363,18 +402,17 @@ int vm_user_range_ok(uint64_t cr3, uint64_t addr, uint64_t size) {
   uint64_t last = addr + size - 1;
   uint64_t va = addr & ~0xFFFULL;
   uint64_t end = last & ~0xFFFULL;
-  uint64_t flags;
-  spin_lock_irqsave(&vm_lock, &flags);
+  uint64_t flags = pt_lock_irqsave(cr3);
   for (;;) {
     if (!user_page_ok_nolock((uint64_t *)cr3, va)) {
-      spin_unlock_irqrestore(&vm_lock, flags);
+      pt_unlock_irqrestore(cr3, flags);
       return 0;
     }
     if (va >= end)
       break;
     va += 4096;
   }
-  spin_unlock_irqrestore(&vm_lock, flags);
+  pt_unlock_irqrestore(cr3, flags);
   return 1;
 }
 
@@ -383,7 +421,7 @@ int vm_user_fixup_write(uint64_t cr3, uint64_t va) {
     return 0;
   uint64_t flags;
   int ret = 0;
-  spin_lock_irqsave(&vm_lock, &flags);
+  flags = pt_lock_irqsave(cr3);
   uint64_t *p4 = (uint64_t *)cr3;
   uint64_t p4e = p4[(va >> 39) & 511];
   if ((p4e & PTE_P) && !(p4e & 0x80)) {
@@ -403,8 +441,85 @@ int vm_user_fixup_write(uint64_t cr3, uint64_t va) {
       }
     }
   }
-  spin_unlock_irqrestore(&vm_lock, flags);
+  pt_unlock_irqrestore(cr3, flags);
+  if (ret)
+    tlb_shootdown(cr3, va & ~0xFFFULL);
   return ret;
+}
+
+int vm_unmap_page(uint64_t cr3, uint64_t va) {
+  if (!cr3)
+    return 0;
+  va &= ~0xFFFULL;
+  uint64_t flags = pt_lock_irqsave(cr3);
+  uint64_t *p4 = (uint64_t *)cr3;
+  uint64_t phys = 0;
+  int i4 = (va >> 39) & 511;
+  if (!(p4[i4] & PTE_P))
+    goto out;
+  uint64_t *p3 = (uint64_t *)(p4[i4] & MASK);
+  int i3 = (va >> 30) & 511;
+  if (!(p3[i3] & PTE_P) || (p3[i3] & 0x80))
+    goto out;
+  uint64_t *p2 = (uint64_t *)(p3[i3] & MASK);
+  int i2 = (va >> 21) & 511;
+  if (!(p2[i2] & PTE_P) || (p2[i2] & 0x80))
+    goto out;
+  uint64_t *p1 = (uint64_t *)(p2[i2] & MASK);
+  int i1 = (va >> 12) & 511;
+  uint64_t pte = p1[i1];
+  if ((pte & PTE_P) && (pte & 0x4)) {
+    phys = pte & MASK;
+    p1[i1] = 0;
+  }
+out:
+  pt_unlock_irqrestore(cr3, flags);
+  if (phys) {
+    tlb_shootdown(cr3, va);
+    pmm_free(phys);
+    return 1;
+  }
+  return 0;
+}
+
+int vm_protect_page(uint64_t cr3, uint64_t va, int prot) {
+  if (!cr3)
+    return 0;
+  va &= ~0xFFFULL;
+  uint64_t flags = pt_lock_irqsave(cr3);
+  uint64_t *p4 = (uint64_t *)cr3;
+  int changed = 0;
+  int i4 = (va >> 39) & 511;
+  if (!(p4[i4] & PTE_P))
+    goto out;
+  uint64_t *p3 = (uint64_t *)(p4[i4] & MASK);
+  int i3 = (va >> 30) & 511;
+  if (!(p3[i3] & PTE_P) || (p3[i3] & 0x80))
+    goto out;
+  uint64_t *p2 = (uint64_t *)(p3[i3] & MASK);
+  int i2 = (va >> 21) & 511;
+  if (!(p2[i2] & PTE_P) || (p2[i2] & 0x80))
+    goto out;
+  uint64_t *p1 = (uint64_t *)(p2[i2] & MASK);
+  int i1 = (va >> 12) & 511;
+  uint64_t pte = p1[i1];
+  if (!(pte & PTE_P) || !(pte & 0x4))
+    goto out;
+  uint64_t pa = pte & MASK;
+  uint64_t nf = 0x05;
+  if (prot & 2) {
+    if (pmm_refcount(pa) > 1)
+      nf |= PTE_COW;
+    else
+      nf |= 0x02;
+  }
+  p1[i1] = pa | nf;
+  changed = 1;
+out:
+  pt_unlock_irqrestore(cr3, flags);
+  if (changed)
+    tlb_shootdown(cr3, va);
+  return changed;
 }
 
 #endif

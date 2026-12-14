@@ -1,28 +1,20 @@
 .code64
 .extern syscall_dispatch
+.set PERCPU_KERNEL_STACK, 16
+.set PERCPU_SYSCALL_SCRATCH, 24
 .section .bss
 .align 16
-.global current_kstack
-current_kstack: .quad 0
 .global force_iret
 force_iret: .byte 0
-.global saved_rsp
-saved_rsp:    .quad 0
-saved_rip:    .quad 0
-saved_rflags: .quad 0
-.global percpu_data
-percpu_data:  .quad 0
 .section .text
 .global syscall_entry
 syscall_entry:
     cli
-    mov %rsp, saved_rsp(%rip)
-    mov %rcx, saved_rip(%rip)
-    mov %r11, saved_rflags(%rip)
-    mov current_kstack(%rip), %rsp
-    push saved_rsp(%rip)
-    push saved_rip(%rip)
-    push saved_rflags(%rip)
+    mov %rsp, %gs:PERCPU_SYSCALL_SCRATCH
+    mov %gs:PERCPU_KERNEL_STACK, %rsp
+    pushq %gs:PERCPU_SYSCALL_SCRATCH
+    push %rcx
+    push %r11
     push %r15
     push %r14
     push %r13
@@ -44,6 +36,7 @@ syscall_entry:
     cli
     mov %rax, debug_syscall_ret(%rip)
     mov %rax, (%rsp)
+    call sched_preempt_check
     jmp .Liret_path
 .Liret_path:
     movb $0, force_iret(%rip)

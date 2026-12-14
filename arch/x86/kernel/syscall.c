@@ -6,11 +6,11 @@
 #include <kernel/proc.h>
 #include <kernel/string.h>
 #include <kernel/syscall.h>
-extern uint64_t saved_rsp;
 #include <kernel/fs.h>
 #ifdef CONFIG_VM
 #include <kernel/pmm.h>
 #include <kernel/vm.h>
+#include <kernel/smp.h>
 #endif
 #include <kernel/acpi.h>
 #include <kernel/fd.h>
@@ -59,11 +59,9 @@ extern int tcp_get_pcb(int fd);
 extern int tcp_readable(int pcb_idx);
 extern int tcp_writable(int pcb_idx);
 #endif
-extern char percpu_data[];
 extern int kbd_read(char *, int);
 extern void syscall_entry(void);
 extern void hex64(uint64_t v);
-extern uint64_t current_kstack;
 static inline uint64_t rdtsc(void) {
   uint32_t a, d;
   __asm__ volatile("rdtsc" : "=a"(a), "=d"(d));
@@ -1110,6 +1108,22 @@ static struct file_vma vmas[MAX_VMAS];
 static uint64_t user_brk_base[MAX_PROCS];
 static uint64_t user_brk_cur[MAX_PROCS];
 static uint64_t user_mmap_base[MAX_PROCS];
+static spinlock_t mmap_locks[MAX_PROCS] __attribute__((aligned(64)));
+static int mmap_locks_ready;
+
+static void mmap_locks_init(void) {
+  if (__atomic_load_n(&mmap_locks_ready, __ATOMIC_ACQUIRE))
+    return;
+  for (int i = 0; i < MAX_PROCS; i++)
+    spinlock_init(&mmap_locks[i]);
+  __atomic_store_n(&mmap_locks_ready, 1, __ATOMIC_RELEASE);
+}
+
+static inline spinlock_t *mmap_lock_of(int pid) {
+  if (pid < 0 || pid >= MAX_PROCS)
+    pid = 0;
+  return &mmap_locks[pid];
+}
 
 static void munmap_page(uint64_t cr3, uint64_t a);
 
@@ -1118,14 +1132,14 @@ static int64_t sys_brk(uint64_t a) {
   if (pid >= MAX_PROCS)
     return -ENOMEM;
   uint64_t fl, cur, base;
-  spin_lock_irqsave(&vm_lock, &fl);
+  spin_lock_irqsave(mmap_lock_of(pid), &fl);
   if (!user_brk_cur[pid]) {
     user_brk_base[pid] = 0x0000100000000000ULL;
     user_brk_cur[pid] = 0x0000100000000000ULL;
   }
   cur = user_brk_cur[pid];
   base = user_brk_base[pid];
-  spin_unlock_irqrestore(&vm_lock, fl);
+  spin_unlock_irqrestore(mmap_lock_of(pid), fl);
   if (a == 0)
     return cur;
   if (a >= base) {
@@ -1139,17 +1153,17 @@ static int64_t sys_brk(uint64_t a) {
       }
       memset((void *)pg, 0, 4096);
       cur += 4096;
-      spin_lock_irqsave(&vm_lock, &fl);
+      spin_lock_irqsave(mmap_lock_of(pid), &fl);
       user_brk_cur[pid] = cur;
-      spin_unlock_irqrestore(&vm_lock, fl);
+      spin_unlock_irqrestore(mmap_lock_of(pid), fl);
     }
     uint64_t want = (a + 4095) & ~4095ULL;
     while (cur > want) {
       cur -= 4096;
-      spin_lock_irqsave(&vm_lock, &fl);
-      munmap_page(current->cr3, cur);
+      spin_lock_irqsave(mmap_lock_of(pid), &fl);
       user_brk_cur[pid] = cur;
-      spin_unlock_irqrestore(&vm_lock, fl);
+      spin_unlock_irqrestore(mmap_lock_of(pid), fl);
+      munmap_page(current->cr3, cur);
     }
   }
   return cur;
@@ -1158,7 +1172,7 @@ static int64_t sys_brk(uint64_t a) {
 void reset_mm_state(int pid) {
   if (pid >= 0 && pid < MAX_PROCS) {
     uint64_t fl;
-    spin_lock_irqsave(&vm_lock, &fl);
+    spin_lock_irqsave(mmap_lock_of(pid), &fl);
     for (int i = 0; i < MAX_VMAS; i++) {
       if (vmas[i].used && vmas[i].pid == pid)
         vmas[i].used = 0;
@@ -1166,7 +1180,7 @@ void reset_mm_state(int pid) {
     user_brk_base[pid] = 0;
     user_brk_cur[pid] = 0;
     user_mmap_base[pid] = 0;
-    spin_unlock_irqrestore(&vm_lock, fl);
+    spin_unlock_irqrestore(mmap_lock_of(pid), fl);
   }
 }
 
@@ -1204,7 +1218,7 @@ int handle_file_page_fault(uint64_t addr, uint64_t err_code) {
   struct file_vma v;
   int found = 0;
   uint64_t fl;
-  spin_lock_irqsave(&vm_lock, &fl);
+  spin_lock_irqsave(mmap_lock_of(pid), &fl);
   for (int i = 0; i < MAX_VMAS; i++) {
     if (vmas[i].used && vmas[i].pid == pid && page_addr >= vmas[i].start &&
         page_addr < (vmas[i].start + vmas[i].length)) {
@@ -1213,7 +1227,7 @@ int handle_file_page_fault(uint64_t addr, uint64_t err_code) {
       break;
     }
   }
-  spin_unlock_irqrestore(&vm_lock, fl);
+  spin_unlock_irqrestore(mmap_lock_of(pid), fl);
   if (!found)
     return 0;
 
@@ -1273,7 +1287,7 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
   uint64_t va;
 
   if (is_file) {
-    spin_lock_irqsave(&vm_lock, &fl);
+    spin_lock_irqsave(mmap_lock_of(pid), &fl);
     if (!user_mmap_base[pid])
       user_mmap_base[pid] = 0x0000600000000000ULL;
     if (fixed) {
@@ -1293,7 +1307,7 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
       }
     }
     if (vma_idx == -1) {
-      spin_unlock_irqrestore(&vm_lock, fl);
+      spin_unlock_irqrestore(mmap_lock_of(pid), fl);
       return -ENOMEM;
     }
     vmas[vma_idx].pid = pid;
@@ -1305,14 +1319,11 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
     vmas[vma_idx].used = 1;
     if (!fixed)
       user_mmap_base[pid] += len;
-    spin_unlock_irqrestore(&vm_lock, fl);
+    spin_unlock_irqrestore(mmap_lock_of(pid), fl);
 
     if (fixed) {
-      for (size_t u = 0; u < len; u += 4096) {
-        spin_lock_irqsave(&vm_lock, &fl);
+      for (size_t u = 0; u < len; u += 4096)
         munmap_page(current->cr3, va + u);
-        spin_unlock_irqrestore(&vm_lock, fl);
-      }
     }
 
     struct fs_file *mf = &fdtable[fd].f;
@@ -1337,11 +1348,8 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
 
       if (vm_map_chk((uint64_t *)current->cr3, va + off, pg, flags) < 0) {
         pmm_free(pg);
-        for (size_t u = 0; u < off; u += 4096) {
-          spin_lock_irqsave(&vm_lock, &fl);
+        for (size_t u = 0; u < off; u += 4096)
           munmap_page(current->cr3, va + u);
-          spin_unlock_irqrestore(&vm_lock, fl);
-        }
         return -ENOMEM;
       }
     }
@@ -1351,7 +1359,7 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
 
 #ifdef CONFIG_VM
   if (current && current->cr3) {
-    spin_lock_irqsave(&vm_lock, &fl);
+    spin_lock_irqsave(mmap_lock_of(pid), &fl);
     if (!user_mmap_base[pid])
       user_mmap_base[pid] = 0x0000600000000000ULL;
     uint64_t va_anon = fixed ? a : user_mmap_base[pid];
@@ -1361,17 +1369,14 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
     }
     if (!fixed)
       user_mmap_base[pid] += len;
-    spin_unlock_irqrestore(&vm_lock, fl);
+    spin_unlock_irqrestore(mmap_lock_of(pid), fl);
     for (size_t off = 0; off < len; off += 4096) {
       uint64_t fr = pmm_alloc();
       if (!fr || vm_map_chk((uint64_t *)current->cr3, va_anon + off, fr, 0x07) < 0) {
         if (fr)
           pmm_free(fr);
-        for (size_t u = 0; u < off; u += 4096) {
-          spin_lock_irqsave(&vm_lock, &fl);
+        for (size_t u = 0; u < off; u += 4096)
           munmap_page(current->cr3, va_anon + u);
-          spin_unlock_irqrestore(&vm_lock, fl);
-        }
         return -ENOMEM;
       }
       memset((void *)fr, 0, 4096);
@@ -1418,30 +1423,7 @@ static int64_t sys_pipe(int pipefd[2]) {
 }
 
 static void munmap_page(uint64_t cr3, uint64_t a) {
-    uint64_t *p4 = (uint64_t *)(uint64_t)cr3;
-    int i4 = (a >> 39) & 511;
-    if (!(p4[i4] & 1)) return;
-
-    uint64_t *p3 = (uint64_t *)(p4[i4] & 0x000FFFFFFFFFF000ULL);
-    int i3 = (a >> 30) & 511;
-    if (!(p3[i3] & 1)) return;
-    if (p3[i3] & 0x80) return;
-
-    uint64_t *p2 = (uint64_t *)(p3[i3] & 0x000FFFFFFFFFF000ULL);
-    int i2 = (a >> 21) & 511;
-    if (!(p2[i2] & 1)) return;
-
-    if (p2[i2] & 0x80)
-        return;
-    uint64_t *p1 = (uint64_t *)(p2[i2] & 0x000FFFFFFFFFF000ULL);
-    int i1 = (a >> 12) & 511;
-    uint64_t pte = p1[i1];
-    if ((pte & 1) && (pte & 4)) {
-        uint64_t phys = pte & 0x000FFFFFFFFFF000ULL;
-        p1[i1] = 0;
-        __asm__ volatile("invlpg (%0)" ::"r"(a) : "memory");
-        pmm_free(phys);
-    }
+    vm_unmap_page(cr3, a);
 }
 
 static int64_t sys_munmap(uint64_t addr, size_t length) {
@@ -1453,39 +1435,9 @@ static int64_t sys_munmap(uint64_t addr, size_t length) {
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     cr3 &= ~0xFFF;
 
-    for (uint64_t a = addr; a < addr + length; a += 0x1000) {
-        uint64_t fl;
-        spin_lock_irqsave(&vm_lock, &fl);
+    for (uint64_t a = addr; a < addr + length; a += 0x1000)
         munmap_page(cr3, a);
-        spin_unlock_irqrestore(&vm_lock, fl);
-    }
     return 0;
-}
-
-static void mprotect_page(uint64_t *p4, uint64_t curr, int prot) {
-    int i4 = (curr >> 39) & 511;
-    if (!(p4[i4] & 1)) return;
-    uint64_t *p3 = (uint64_t *)(p4[i4] & 0x000FFFFFFFFFF000ULL);
-    int i3 = (curr >> 30) & 511;
-    if (!(p3[i3] & 1)) return;
-    if (p3[i3] & 0x80) return;
-    uint64_t *p2 = (uint64_t *)(p3[i3] & 0x000FFFFFFFFFF000ULL);
-    int i2 = (curr >> 21) & 511;
-    if (!(p2[i2] & 1)) return;
-    if (p2[i2] & 0x80) return;
-    uint64_t *p1 = (uint64_t *)(p2[i2] & 0x000FFFFFFFFFF000ULL);
-    int i1 = (curr >> 12) & 511;
-    if (!(p1[i1] & 1) || !(p1[i1] & 4)) return;
-    uint64_t pa = p1[i1] & 0x000FFFFFFFFFF000ULL;
-    uint64_t flags = 0x05;
-    if (prot & 2) {
-        if (pmm_refcount(pa) > 1)
-            flags |= 0x200;
-        else
-            flags |= 0x02;
-    }
-    p1[i1] = pa | flags;
-    __asm__ volatile("invlpg (%0)" ::"r"(curr) : "memory");
 }
 
 static int64_t sys_mprotect(uint64_t addr, size_t len, int prot) {
@@ -1498,7 +1450,7 @@ static int64_t sys_mprotect(uint64_t addr, size_t len, int prot) {
   }
   int pid = current ? current->tgid : 0;
   uint64_t fl;
-  spin_lock_irqsave(&vm_lock, &fl);
+  spin_lock_irqsave(mmap_lock_of(pid), &fl);
   for (int i = 0; i < MAX_VMAS; i++) {
     if (vmas[i].used && vmas[i].pid == pid) {
       if (addr < vmas[i].start + vmas[i].length && (addr + len) > vmas[i].start) {
@@ -1506,14 +1458,10 @@ static int64_t sys_mprotect(uint64_t addr, size_t len, int prot) {
       }
     }
   }
-  spin_unlock_irqrestore(&vm_lock, fl);
-  uint64_t *p4 = (uint64_t *)current->cr3;
+  spin_unlock_irqrestore(mmap_lock_of(pid), fl);
   uint64_t end = addr + len;
-  for (uint64_t curr = addr; curr < end; curr += 4096) {
-    spin_lock_irqsave(&vm_lock, &fl);
-    mprotect_page(p4, curr, prot);
-    spin_unlock_irqrestore(&vm_lock, fl);
-  }
+  for (uint64_t curr = addr; curr < end; curr += 4096)
+    vm_protect_page(current->cr3, curr, prot);
   return 0;
 }
 
@@ -1815,6 +1763,8 @@ static void fork_trampoline(void *arg) {
   kfree(arg);
   current->cr3 = ctx.cr3;
   current->fsbase = ctx.fsbase;
+  __atomic_store_n(&this_cpu()->active_cr3, ctx.cr3 & ~0xFFFULL,
+                   __ATOMIC_RELEASE);
   __asm__ volatile("mov %0, %%cr3" ::"r"(ctx.cr3) : "memory");
   __asm__ volatile("wrmsr" ::"c"(0xC0000100),
                    "a"((uint32_t)(ctx.fsbase & 0xFFFFFFFF)),
@@ -1910,12 +1860,22 @@ static int64_t do_clone(struct pt_regs *r, uint64_t flags, uint64_t stack, uint6
     }
     memcpy(cwd_table[rc], cwd_table[parent_pid], 256);
     {
-      uint64_t mfl;
-      spin_lock_irqsave(&vm_lock, &mfl);
+      int la = parent_pid, lb = rc;
+      if (la > lb) {
+        int t = la;
+        la = lb;
+        lb = t;
+      }
+      uint64_t f1, f2 = 0;
+      spin_lock_irqsave(&mmap_locks[la], &f1);
+      if (lb != la)
+        spin_lock_irqsave(&mmap_locks[lb], &f2);
       user_brk_base[rc] = user_brk_base[parent_pid];
       user_brk_cur[rc] = user_brk_cur[parent_pid];
       user_mmap_base[rc] = user_mmap_base[parent_pid];
-      spin_unlock_irqrestore(&vm_lock, mfl);
+      if (lb != la)
+        spin_unlock_irqrestore(&mmap_locks[lb], f2);
+      spin_unlock_irqrestore(&mmap_locks[la], f1);
     }
   }
 
@@ -3254,11 +3214,11 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
 }
 
 void syscall_init(void) {
+  mmap_locks_init();
   wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SCE);
   wrmsr(MSR_STAR, ((uint64_t)0x08 << 32) | ((uint64_t)0x18 << 48));
   wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
   wrmsr(MSR_FMASK, 0x200);
-  wrmsr(MSR_KERNEL_GS_BASE, (uint64_t)percpu_data);
 }
 void syscall_selftest(void) {
   struct pt_regs r;

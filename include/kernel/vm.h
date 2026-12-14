@@ -16,5 +16,7 @@ int vm_cow_handle(uint64_t *cr3, uint64_t va);
 void vm_map_kernel_shared(uint64_t va, uint64_t pa, uint64_t flags);
 int vm_user_range_ok(uint64_t cr3, uint64_t addr, uint64_t size);
 int vm_user_fixup_write(uint64_t cr3, uint64_t va);
+int vm_unmap_page(uint64_t cr3, uint64_t va);
+int vm_protect_page(uint64_t cr3, uint64_t va, int prot);
 #endif
 void vm_sanitize_boot_cr3(void);

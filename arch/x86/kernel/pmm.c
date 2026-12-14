@@ -9,7 +9,7 @@
 #define MAX_MEM (1024ULL * 1024 * 1024)
 #define NF (MAX_MEM / 4096)
 static uint8_t bmp[NF / 8];
-static uint8_t refs[NF];
+static uint32_t refs[NF];
 static int oom_reported;
 static size_t hint;
 DEFINE_SPINLOCK(pmm_lock);
@@ -80,7 +80,7 @@ void pmm_ref(uint64_t a) {
     size_t i = (a - BASE) / 4096;
     uint64_t flags;
     spin_lock_irqsave(&pmm_lock, &flags);
-    if (i < NF && refs[i] && refs[i] < 255) refs[i]++;
+    if (i < NF && refs[i] && refs[i] < 0xFFFFFFFFu) refs[i]++;
     spin_unlock_irqrestore(&pmm_lock, flags);
 }
 
@@ -93,6 +93,28 @@ int pmm_refcount(uint64_t a) {
     if (i < NF) r = refs[i];
     spin_unlock_irqrestore(&pmm_lock, flags);
     return r;
+}
+
+int pmm_cow_claim(uint64_t a) {
+    if (a < BASE) return -1;
+    size_t i = (a - BASE) / 4096;
+    uint64_t flags;
+    int r = -1;
+    spin_lock_irqsave(&pmm_lock, &flags);
+    if (i < NF && refs[i]) {
+        if (refs[i] == 1) {
+            r = 1;
+        } else if (refs[i] < 0xFFFFFFFFu) {
+            refs[i]++;
+            r = 0;
+        }
+    }
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return r;
+}
+
+void pmm_cow_release(uint64_t a) {
+    pmm_free(a);
 }
 
 void pmm_free(uint64_t a) {

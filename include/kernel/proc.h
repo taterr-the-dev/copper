@@ -2,6 +2,7 @@
 #define _KERNEL_PROC_H
 #include <kernel/types.h>
 #include <kernel/spinlock.h>
+#include <kernel/percpu.h>
 #define TASK_STACK 65536
 #define MAX_PROCS 256
 #define USTACK_VA 0x0000700000000000ULL
@@ -30,6 +31,7 @@ struct task {
     uint64_t ctx_rsp;
     uint32_t pid;
     uint8_t state;
+    uint32_t on_cpu;
     void (*fn)(void *);
     void *arg;
     uint8_t *stack;
@@ -102,10 +104,14 @@ struct ksigaction {
 #define CLONE_CHILD_CLEARTID 0x00200000UL
 #define CLONE_CHILD_SETTID   0x01000000UL
 
-extern struct task *current;
+#define current (this_cpu()->current)
 void scheduler_init(void);
+void sched_init_cpu(uint32_t cpu);
 int kthread_create(void (*fn)(void *), void *arg, const char *name);
 void schedule(void);
+void sched_finish_switch(void);
+void sched_preempt_check(void);
+void sched_kick_idle(void);
 void yield(void);
 void kthread_exit(void);
 void sched_tick(void);
