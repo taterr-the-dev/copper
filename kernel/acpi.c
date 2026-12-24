@@ -45,6 +45,15 @@ static void acpi_parse_madt(struct acpi_sdt_header *hdr) {
         } else if (entry->type == 5 && entry->length == 12) {
             struct acpi_madt_lapic_override *ovr = (struct acpi_madt_lapic_override *)ptr;
             acpi.lapic_address = ovr->address;
+        } else if (entry->type == 2 && entry->length == 10) {
+            struct acpi_madt_interrupt_override *iso = (struct acpi_madt_interrupt_override *)ptr;
+            if (acpi.irq_override_count < ACPI_MAX_IRQ_OVERRIDES) {
+                struct acpi_irq_override *o = &acpi.irq_overrides[acpi.irq_override_count++];
+                o->bus = iso->bus;
+                o->source = iso->source;
+                o->gsi = iso->gsi;
+                o->flags = iso->flags;
+            }
         }
 
         ptr += entry->length;
@@ -98,7 +107,8 @@ void acpi_enable_power_button(void) {
     struct acpi_generic_address en_reg = acpi.pm1a_evt;
     en_reg.address += 2;
     arch_acpi_pm_write_gas(&en_reg, 0x100);
-    pic_clear_mask(acpi.sci_interrupt);
+    irq_set_trigger(acpi.sci_interrupt, 1, 1);
+    irq_enable(acpi.sci_interrupt);
     con_puts("[ACPI] Power button event enabled.\n");
 }
 

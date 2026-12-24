@@ -9,8 +9,31 @@
 
 extern uint64_t timer_ticks;
 extern int proc_get_task_fd_path(int pid, int fd, char *buf, size_t sz);
+extern int proc_get_task_cwd(int pid, char *buf, size_t sz);
 
 struct pbuf { char *data; size_t size; };
+
+struct proc_task_info {
+    uint32_t pid;
+    uint32_t tgid;
+    uint32_t ppid;
+    uint32_t threads;
+    uint8_t state;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t euid;
+    uint32_t egid;
+    uint32_t suid;
+    uint32_t sgid;
+    int pgrp;
+    uint64_t utime;
+    uint64_t stime;
+    uint64_t cutime;
+    uint64_t cstime;
+    char name[16];
+    char root[256];
+    char exe[256];
+};
 
 static void pstr(char *b, int *o, const char *s) { while (*s) b[(*o)++] = *s++; }
 static void pdec(char *b, int *o, uint64_t v) {
@@ -20,17 +43,67 @@ static void pdec(char *b, int *o, uint64_t v) {
     while (i) b[(*o)++] = t[--i];
 }
 
-static int find_task_info(int pid, char *name, size_t namesz, int *outpid) {
-    if (!current) return 0;
+static char state_char(uint8_t st) {
+    switch (st) {
+    case T_RUN:
+    case T_READY: return 'R';
+    case T_ZOMBIE: return 'Z';
+    case T_BLOCKED: return 'S';
+    case T_DEAD: return 'X';
+    default: return 'S';
+    }
+}
+
+static const char *state_text(uint8_t st) {
+    switch (st) {
+    case T_RUN: return "running";
+    case T_READY: return "running";
+    case T_ZOMBIE: return "zombie";
+    case T_BLOCKED: return "sleeping";
+    case T_DEAD: return "dead";
+    default: return "sleeping";
+    }
+}
+
+static int task_snapshot(int pid, struct proc_task_info *out) {
+    if (!current || pid <= 0 || !out) return 0;
     uint64_t flags;
     int found = 0;
     spin_lock_irqsave(&sched_lock, &flags);
     struct task *t = current;
     do {
-        if (t->pid == (uint32_t)pid) {
-            strncpy(name, t->name, namesz);
-            name[namesz - 1] = '\0';
-            if (outpid) *outpid = (int)t->pid;
+        if ((int)t->pid == pid) {
+            memset(out, 0, sizeof(*out));
+            out->pid = t->pid;
+            out->tgid = t->tgid;
+            out->ppid = t->parent ? t->parent->pid : 0;
+            out->state = t->state;
+            strncpy(out->name, t->name, sizeof(out->name));
+            out->name[sizeof(out->name) - 1] = '\0';
+            strncpy(out->root, t->root, sizeof(out->root));
+            out->root[sizeof(out->root) - 1] = '\0';
+            if (!out->root[0])
+                strcpy(out->root, "/");
+            strncpy(out->exe, t->exe, sizeof(out->exe));
+            out->exe[sizeof(out->exe) - 1] = '\0';
+            out->uid = t->uid;
+            out->gid = t->gid;
+            out->euid = t->euid;
+            out->egid = t->egid;
+            out->suid = t->suid;
+            out->sgid = t->sgid;
+            out->pgrp = t->pgrp;
+            out->utime = t->utime_ticks;
+            out->stime = t->stime_ticks;
+            out->cutime = t->child_utime_ticks;
+            out->cstime = t->child_stime_ticks;
+            out->threads = 0;
+            struct task *u = current;
+            do {
+                if (u->tgid == t->tgid)
+                    out->threads++;
+                u = u->next;
+            } while (u != current);
             found = 1;
             break;
         }
@@ -71,10 +144,12 @@ static void gen_static(int idx, char *b, int *o) {
         do {
             if (count++ > MAX_PROCS) break;
             if (!t->next || (uint64_t)t->next < 0x100000) break;
-            pdec(b, o, t->pid);
-            pstr(b, o, " ");
-            pstr(b, o, t->name);
-            pstr(b, o, "\n");
+            if (t->pid != 0) {
+                pdec(b, o, t->pid);
+                pstr(b, o, " ");
+                pstr(b, o, t->name);
+                pstr(b, o, "\n");
+            }
             t = t->next;
         } while (t != s);
         spin_unlock_irqrestore(&sched_lock, flags);
@@ -95,7 +170,7 @@ static void gen_static(int idx, char *b, int *o) {
 
 static int parse_path(const char *path, int *pid_out, int *fd_out) {
     if (strcmp(path, "/") == 0 || strcmp(path, "/proc") == 0 || strcmp(path, "proc") == 0) return 0;
-    
+
     const char *p = path;
     if (*p == '/') p++;
     if (strncmp(p, "proc/", 5) == 0) p += 5;
@@ -107,6 +182,11 @@ static int parse_path(const char *path, int *pid_out, int *fd_out) {
         p += 4;
         is_self = 1;
         if (*p == '/') p++;
+    } else if (strncmp(p, "thread-self", 11) == 0 && (p[11] == '/' || p[11] == 0)) {
+        *pid_out = current ? current->pid : 0;
+        p += 11;
+        is_self = 1;
+        if (*p == '/') p++;
     }
 
     if (*p == 0) return 1;
@@ -114,7 +194,12 @@ static int parse_path(const char *path, int *pid_out, int *fd_out) {
     if (!is_self) {
         int pid = 0;
         int parsed = 0;
-        while (*p >= '0' && *p <= '9') { pid = pid * 10 + (*p - '0'); p++; parsed = 1; }
+        while (*p >= '0' && *p <= '9') {
+            pid = pid * 10 + (*p - '0');
+            p++;
+            parsed = 1;
+            if (pid > 100000000) return -1;
+        }
         if (!parsed) {
             for (int i = 0; i < STATIC_COUNT; i++) {
                 if (strcmp(p, static_names[i]) == 0) {
@@ -127,6 +212,7 @@ static int parse_path(const char *path, int *pid_out, int *fd_out) {
         *pid_out = pid;
         if (*p == 0) return 1;
         if (*p == '/') p++;
+        if (*p == 0) return 1;
     }
 
     if (strncmp(p, "fd", 2) == 0) {
@@ -142,10 +228,16 @@ static int parse_path(const char *path, int *pid_out, int *fd_out) {
                 return 4;
             }
         }
+        return -1;
     }
 
     if (strcmp(p, "status") == 0) return 5;
     if (strcmp(p, "cmdline") == 0) return 6;
+    if (strcmp(p, "cwd") == 0) return 7;
+    if (strcmp(p, "exe") == 0) return 8;
+    if (strcmp(p, "root") == 0) return 9;
+    if (strcmp(p, "comm") == 0) return 10;
+    if (strcmp(p, "stat") == 0) return 11;
 
     return -1;
 }
@@ -154,9 +246,50 @@ static int proc_open(void *sb, const char *path, struct fs_file *f) {
     (void)sb;
     int pid = 0, fd = 0;
     int type = parse_path(path, &pid, &fd);
-    
-    if (type == 0 || type == 1 || type == 2 || type == 4) {
-        f->mode = (type == 4) ? 0120777 : 0040555;
+    if (type < 0) return -ENOENT;
+
+    if (type == 0) {
+        f->mode = 0040555;
+        f->size = 0;
+        f->pos = 0;
+        f->priv = NULL;
+        return 0;
+    }
+
+    if (type == 3) {
+        char *b = kmalloc(1024);
+        int o = 0;
+        struct pbuf *pb = kmalloc(sizeof(*pb));
+        if (!b || !pb) {
+            if (b) kfree(b);
+            if (pb) kfree(pb);
+            return -ENOMEM;
+        }
+        gen_static(pid, b, &o);
+        pb->data = b; pb->size = o;
+        f->priv = pb; f->size = o; f->pos = 0;
+        f->mode = 0100444;
+        return 0;
+    }
+
+    struct proc_task_info ti;
+    if (!task_snapshot(pid, &ti)) return -ENOENT;
+
+    if (type == 1 || type == 2) {
+        f->mode = 0040555;
+        f->size = 0;
+        f->pos = 0;
+        f->priv = NULL;
+        return 0;
+    }
+
+    if (type == 4 || type == 7 || type == 8 || type == 9) {
+        if (type == 4) {
+            char tmp[128];
+            if (proc_get_task_fd_path(ti.tgid, fd, tmp, sizeof(tmp)) != 0)
+                return -ENOENT;
+        }
+        f->mode = 0120777;
         f->size = 0;
         f->pos = 0;
         f->priv = NULL;
@@ -166,24 +299,49 @@ static int proc_open(void *sb, const char *path, struct fs_file *f) {
     char *b = kmalloc(1024);
     int o = 0;
     struct pbuf *pb = kmalloc(sizeof(*pb));
+    if (!b || !pb) {
+        if (b) kfree(b);
+        if (pb) kfree(pb);
+        return -ENOMEM;
+    }
 
-    if (type == 3) {
-        gen_static(pid, b, &o);
-    } else if (type == 5) {
-        char name[16]; int tpid = 0;
-        if (!find_task_info(pid, name, sizeof(name), &tpid)) {
-            kfree(b); kfree(pb); return -ENOENT;
-        }
-        pstr(b, &o, "Name:\t"); pstr(b, &o, name); pstr(b, &o, "\n");
-        pstr(b, &o, "State:\tR (running)\n");
-        pstr(b, &o, "Pid:\t"); pdec(b, &o, tpid); pstr(b, &o, "\n");
+    if (type == 5) {
+        pstr(b, &o, "Name:\t"); pstr(b, &o, ti.name); pstr(b, &o, "\n");
+        pstr(b, &o, "State:\t"); b[o++] = state_char(ti.state);
+        pstr(b, &o, " ("); pstr(b, &o, state_text(ti.state)); pstr(b, &o, ")\n");
+        pstr(b, &o, "Tgid:\t"); pdec(b, &o, ti.tgid); pstr(b, &o, "\n");
+        pstr(b, &o, "Pid:\t"); pdec(b, &o, ti.pid); pstr(b, &o, "\n");
+        pstr(b, &o, "PPid:\t"); pdec(b, &o, ti.ppid); pstr(b, &o, "\n");
+        pstr(b, &o, "Uid:\t"); pdec(b, &o, ti.uid); pstr(b, &o, "\t");
+        pdec(b, &o, ti.euid); pstr(b, &o, "\t");
+        pdec(b, &o, ti.suid); pstr(b, &o, "\t");
+        pdec(b, &o, ti.uid); pstr(b, &o, "\n");
+        pstr(b, &o, "Gid:\t"); pdec(b, &o, ti.gid); pstr(b, &o, "\t");
+        pdec(b, &o, ti.egid); pstr(b, &o, "\t");
+        pdec(b, &o, ti.sgid); pstr(b, &o, "\t");
+        pdec(b, &o, ti.gid); pstr(b, &o, "\n");
+        pstr(b, &o, "Threads:\t"); pdec(b, &o, ti.threads); pstr(b, &o, "\n");
+        pstr(b, &o, "VmSize:\t0 kB\nVmRSS:\t0 kB\n");
     } else if (type == 6) {
-        char name[16];
-        if (!find_task_info(pid, name, sizeof(name), NULL)) {
-            kfree(b); kfree(pb); return -ENOENT;
-        }
-        pstr(b, &o, name); pstr(b, &o, "\0");
-        o++;
+        pstr(b, &o, ti.name);
+        b[o++] = '\0';
+    } else if (type == 10) {
+        pstr(b, &o, ti.name);
+        pstr(b, &o, "\n");
+    } else if (type == 11) {
+        pdec(b, &o, ti.pid); pstr(b, &o, " ("); pstr(b, &o, ti.name); pstr(b, &o, ") ");
+        b[o++] = state_char(ti.state);
+        pstr(b, &o, " ");
+        pdec(b, &o, ti.ppid); pstr(b, &o, " ");
+        pdec(b, &o, (uint64_t)(ti.pgrp > 0 ? ti.pgrp : 0));
+        pstr(b, &o, " 0 0 0 0 0 0 0 0 ");
+        pdec(b, &o, ti.utime); pstr(b, &o, " ");
+        pdec(b, &o, ti.stime); pstr(b, &o, " ");
+        pdec(b, &o, ti.cutime); pstr(b, &o, " ");
+        pdec(b, &o, ti.cstime);
+        pstr(b, &o, " 20 0 ");
+        pdec(b, &o, ti.threads);
+        pstr(b, &o, " 0 0 0 0\n");
     } else {
         kfree(b); kfree(pb);
         return -ENOENT;
@@ -215,47 +373,82 @@ static int proc_close(struct fs_file *f) {
 
 static int proc_readdir(void *sb, const char *path, int idx, struct fs_dirent *out) {
     (void)sb;
+    memset(out, 0, sizeof(*out));
     int pid = 0, fd = 0;
     int type = parse_path(path, &pid, &fd);
+
+    if (type < 0) return -1;
 
     if (type == 0) {
         if (idx < STATIC_COUNT) {
             strcpy(out->name, static_names[idx]);
-            out->is_dir = 0; return 0;
+            out->is_dir = 0;
+            out->mode = 0100444;
+            return 0;
         }
         idx -= STATIC_COUNT;
-        if (idx == 0) { strcpy(out->name, "self"); out->is_dir = 1; return 0; }
+        if (idx == 0) {
+            strcpy(out->name, "self");
+            out->is_dir = 1;
+            out->mode = 0040555;
+            return 0;
+        }
         idx--;
-        
+        if (idx == 0) {
+            strcpy(out->name, "thread-self");
+            out->is_dir = 1;
+            out->mode = 0040555;
+            return 0;
+        }
+        idx--;
+
         uint64_t flags;
         spin_lock_irqsave(&sched_lock, &flags);
-        struct task *t = current; int count = 0; int found = -1;
-        do {
-            if (count == idx) {
-                char tmp[16]; int o=0; pdec(tmp, &o, t->pid); tmp[o]=0;
-                strcpy(out->name, tmp);
-                out->is_dir = 1; found = 0; break;
-            }
-            t = t->next; count++;
-        } while (t != current);
+        struct task *t = current;
+        int count = 0;
+        int found = -1;
+        if (t) {
+            do {
+                if (t->pid != 0 && t->tgid == t->pid) {
+                    if (count == idx) {
+                        char tmp[16]; int o = 0; pdec(tmp, &o, t->pid); tmp[o] = 0;
+                        strcpy(out->name, tmp);
+                        out->is_dir = 1;
+                        out->mode = 0040555;
+                        found = 0;
+                        break;
+                    }
+                    count++;
+                }
+                t = t->next;
+            } while (t != current);
+        }
         spin_unlock_irqrestore(&sched_lock, flags);
         return found;
     }
-    
+
     if (type == 1) {
-        const char *files[] = {"status", "cmdline", "fd"};
-        if (idx < 3) { strcpy(out->name, files[idx]); out->is_dir = (idx == 2); return 0; }
-        return -1;
+        struct proc_task_info ti;
+        if (!task_snapshot(pid, &ti)) return -1;
+        static const char *files[] = {"status", "stat", "comm", "cmdline", "cwd", "exe", "root", "fd"};
+        static const uint32_t modes[] = {0100444, 0100444, 0100444, 0100444, 0120777, 0120777, 0120777, 0040555};
+        static const int dirs[] = {0, 0, 0, 0, 0, 0, 0, 1};
+        if (idx < 0 || idx >= 8) return -1;
+        strcpy(out->name, files[idx]);
+        out->is_dir = dirs[idx];
+        out->mode = modes[idx];
+        return 0;
     }
 
     if (type == 2) {
-        if (pid < 0 || pid >= MAX_PROCS) return -1;
+        struct proc_task_info ti;
+        if (!task_snapshot(pid, &ti)) return -1;
         char buf[128];
         int found = 0;
         for (int i = 0; i < MAXFD; i++) {
-            if (proc_get_task_fd_path(pid, i, buf, sizeof(buf)) == 0) {
+            if (proc_get_task_fd_path(ti.tgid, i, buf, sizeof(buf)) == 0) {
                 if (found == idx) {
-                    char tmp[16]; int o=0; pdec(tmp, &o, i); tmp[o]=0;
+                    char tmp[16]; int o = 0; pdec(tmp, &o, i); tmp[o] = 0;
                     strcpy(out->name, tmp);
                     out->is_dir = 0;
                     out->mode = 0120777;
@@ -270,26 +463,55 @@ static int proc_readdir(void *sb, const char *path, int idx, struct fs_dirent *o
     return -1;
 }
 
+static int copy_link(const char *src, char *buf, size_t bufsz) {
+    if (!buf || bufsz == 0) return -EINVAL;
+    size_t len = strlen(src);
+    if (len >= bufsz) len = bufsz - 1;
+    memcpy(buf, src, len);
+    buf[len] = 0;
+    return (int)len;
+}
+
 static int proc_readlink(void *sb, const char *path, char *buf, size_t bufsz) {
     (void)sb;
     int pid = 0, fd = 0;
     int type = parse_path(path, &pid, &fd);
+    if (type < 0) return -EINVAL;
 
     const char *p = path;
     if (*p == '/') p++;
     if (strncmp(p, "proc/", 5) == 0) p += 5;
-    if (strcmp(p, "self") == 0) {
-        int o = 0; pdec(buf, &o, current->pid); buf[o] = 0; return o;
+    if (strcmp(p, "self") == 0 || strcmp(p, "thread-self") == 0) {
+        char tmp[16]; int o = 0; pdec(tmp, &o, current ? current->pid : 0); tmp[o] = 0;
+        return copy_link(tmp, buf, bufsz);
     }
+    if (type == 0 || type == 3)
+        return -EINVAL;
+
+    struct proc_task_info ti;
+    if (!task_snapshot(pid, &ti)) return -ENOENT;
 
     if (type == 4) {
         char tmp[128];
-        if (proc_get_task_fd_path(pid, fd, tmp, sizeof(tmp)) == 0) {
-            size_t len = strlen(tmp);
-            if (len >= bufsz) len = bufsz - 1;
-            memcpy(buf, tmp, len); buf[len] = 0;
-            return len;
-        }
+        if (proc_get_task_fd_path(ti.tgid, fd, tmp, sizeof(tmp)) == 0)
+            return copy_link(tmp, buf, bufsz);
+        return -ENOENT;
+    }
+    if (type == 7) {
+        char tmp[256];
+        if (proc_get_task_cwd(ti.tgid, tmp, sizeof(tmp)) == 0)
+            return copy_link(tmp, buf, bufsz);
+        return -EINVAL;
+    }
+    if (type == 8) {
+        if (ti.exe[0])
+            return copy_link(ti.exe, buf, bufsz);
+        return -EINVAL;
+    }
+    if (type == 9) {
+        if (ti.root[0])
+            return copy_link(ti.root, buf, bufsz);
+        return -EINVAL;
     }
     return -EINVAL;
 }

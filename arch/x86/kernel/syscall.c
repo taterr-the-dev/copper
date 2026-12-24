@@ -414,6 +414,15 @@ static int fd_alloc_locked(void) {
 static void epoll_forget_fd(int tgid, int fd);
 static void epoll_release(int tgid, int fd);
 
+int proc_get_task_cwd(int pid, char *buf, size_t sz) {
+  if (pid < 0 || pid >= MAX_PROCS || sz == 0)
+    return -1;
+  cwd_init();
+  strncpy(buf, cwd_table[pid], sz);
+  buf[sz - 1] = '\0';
+  return 0;
+}
+
 int proc_get_task_fd_path(int pid, int fd, char *buf, size_t sz) {
   if (pid < 0 || pid >= MAX_PROCS)
     return -1;
@@ -2107,6 +2116,7 @@ static int64_t do_clone(struct pt_regs *r, uint64_t flags, uint64_t stack, uint6
   }
 
   task_fpu_inherit(rc);
+  task_exec_inherit(rc);
   if (flags & CLONE_PARENT_SETTID) {
     uint32_t tid = (uint32_t)rc;
     proc_user_write(ptid, &tid, 4);

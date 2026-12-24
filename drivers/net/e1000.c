@@ -172,9 +172,8 @@ void e1000_init() {
 
         uint8_t irq_line = pci_config_read32(bus, slot, 0, 0x3C) & 0xFF;
         irq_register(irq_line, e1000_irq);
-        extern void pic_clear_mask(uint8_t irq);
-        pic_clear_mask(irq_line);
-        pic_clear_mask(2);
+        irq_set_trigger(irq_line, 1, 1);
+        irq_enable(irq_line);
 
         uint32_t ctrl = e1000_reg_read(0x0000);
         ctrl |= 0x00000241;

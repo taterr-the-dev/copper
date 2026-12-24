@@ -44,6 +44,9 @@ extern void user_thread(void *);
 #include <kernel/acpi_bus.h>
 #include <kernel/pci.h>
 #include <kernel/fbcon.h>
+#ifdef CONFIG_LAPIC
+#include <kernel/ioapic.h>
+#endif
 
 extern void put_u64(uint64_t v);
 #ifdef CONFIG_RUN_INIT
@@ -201,6 +204,12 @@ void kernel_main(uint32_t magic, uint32_t mboot_ptr) {
   pic_remap(32, 40);
   idt_install();
   timer_init();
+  irq_init();
+#ifdef CONFIG_LAPIC
+  int use_ioapic = ioapic_init() > 0;
+#else
+  int use_ioapic = 0;
+#endif
 #ifdef CONFIG_PS2_KEYBOARD
   kbd_init();
 #endif
@@ -208,26 +217,33 @@ void kernel_main(uint32_t magic, uint32_t mboot_ptr) {
   extern void mouse_init(void);
   mouse_init();
 #endif
+  if (use_ioapic) {
+    pic_mask_all();
+    irq_enable(1);
+    irq_enable(14);
+    irq_enable(15);
+  } else {
 #ifdef CONFIG_LAPIC
-  pic_set_mask(0);
+    pic_set_mask(0);
 #else
-  pic_clear_mask(0);
+    pic_clear_mask(0);
 #endif
-  pic_clear_mask(1);
-  pic_clear_mask(2);
-  pic_clear_mask(3);
-  pic_clear_mask(4);
-  pic_set_mask(5);
-  pic_set_mask(6);
-  pic_set_mask(7);
-  pic_set_mask(8);
-  pic_set_mask(9);
-  pic_set_mask(10);
-  pic_set_mask(11);
-  pic_clear_mask(12);
-  pic_set_mask(13);
-  pic_clear_mask(14);
-  pic_clear_mask(15);
+    pic_clear_mask(1);
+    pic_clear_mask(2);
+    pic_clear_mask(3);
+    pic_clear_mask(4);
+    pic_set_mask(5);
+    pic_set_mask(6);
+    pic_set_mask(7);
+    pic_set_mask(8);
+    pic_set_mask(9);
+    pic_set_mask(10);
+    pic_set_mask(11);
+    pic_clear_mask(12);
+    pic_set_mask(13);
+    pic_clear_mask(14);
+    pic_clear_mask(15);
+  }
   con_puts("[OK] Interrupts enabled.\n");
   arch_sti();
   extern void acpi_enable_power_button(void);

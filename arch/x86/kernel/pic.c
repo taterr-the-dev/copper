@@ -32,6 +32,13 @@ void pic_clear_mask(uint8_t irq) {
   outb(p, inb(p) & ~(1 << b));
   spin_unlock_irqrestore(&pic_lock, flags);
 }
+void pic_mask_all(void) {
+  uint64_t flags;
+  spin_lock_irqsave(&pic_lock, &flags);
+  outb(P1 + 1, 0xFF);
+  outb(P2 + 1, 0xFF);
+  spin_unlock_irqrestore(&pic_lock, flags);
+}
 void pic_sendEOI(uint8_t irq) {
   if (irq >= 8)
     outb(P2, 0x20);

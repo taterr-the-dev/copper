@@ -8,8 +8,8 @@
 #ifdef CONFIG_NET
 extern void put_u64(uint64_t v);
 uint32_t my_ip = 0x0F02000A;
-uint32_t my_mask = 0xFFFFFF00;
-uint32_t my_gw = 0xC0A80101;
+uint32_t my_mask = 0x00FFFFFF;
+uint32_t my_gw = 0x0202000A;
 uint8_t my_mac[6];
 
 struct udp_packet {
@@ -78,6 +78,7 @@ static void send_arp_reply(uint32_t target_ip, uint8_t *target_mac) {
 
 static uint8_t arp_cache_mac[6] = {0};
 static uint32_t arp_cache_ip = 0;
+static spinlock_t arp_lock = SPINLOCK_INIT;
 
 static void arp_request(uint32_t target_ip) {
   uint8_t pkt[42];
@@ -102,22 +103,47 @@ static void arp_request(uint32_t target_ip) {
   netif_tx(pkt, 42);
 }
 
+static int arp_lookup(uint32_t ip, uint8_t *out_mac) {
+  uint64_t flags;
+  spin_lock_irqsave(&arp_lock, &flags);
+  if (arp_cache_ip != ip) {
+    spin_unlock_irqrestore(&arp_lock, flags);
+    return -1;
+  }
+  memcpy(out_mac, arp_cache_mac, 6);
+  spin_unlock_irqrestore(&arp_lock, flags);
+  return 0;
+}
+
+static void arp_learn(uint32_t ip, const uint8_t *mac) {
+  if (!ip)
+    return;
+  uint64_t flags;
+  spin_lock_irqsave(&arp_lock, &flags);
+  arp_cache_ip = ip;
+  memcpy(arp_cache_mac, mac, 6);
+  spin_unlock_irqrestore(&arp_lock, flags);
+}
+
+int arp_resolve_nonblock(uint32_t ip, uint8_t *out_mac) {
+  if (arp_lookup(ip, out_mac) == 0)
+    return 0;
+  arp_request(ip);
+  return -1;
+}
+
 int arp_resolve(uint32_t ip, uint8_t *out_mac) {
   extern void e1000_poll_rx(void);
 
-  if (arp_cache_ip == ip) {
-    memcpy(out_mac, arp_cache_mac, 6);
+  if (arp_lookup(ip, out_mac) == 0)
     return 0;
-  }
 
   for (int attempt = 0; attempt < 3; attempt++) {
     arp_request(ip);
     for (int wait = 0; wait < 10000; wait++) {
       e1000_poll_rx();
-      if (arp_cache_ip == ip) {
-        memcpy(out_mac, arp_cache_mac, 6);
+      if (arp_lookup(ip, out_mac) == 0)
         return 0;
-      }
     }
   }
   return -1;
@@ -133,8 +159,7 @@ void netif_rx_packet(uint8_t *pkt, int len) {
       uint8_t op = pkt[21];
       if (op == 2) {
         uint32_t sender_ip = *(uint32_t *)(pkt + 28);
-        memcpy(arp_cache_mac, pkt + 22, 6);
-        arp_cache_ip = sender_ip;
+        arp_learn(sender_ip, pkt + 22);
       }
       if (op == 1) {
         uint32_t target_ip = *(uint32_t *)(pkt + 38);
@@ -155,6 +180,12 @@ void netif_rx_packet(uint8_t *pkt, int len) {
     uint32_t dst_ip = *(uint32_t *)(pkt + 30);
     if (dst_ip != my_ip)
       return;
+
+    uint32_t pkt_src_ip = *(uint32_t *)(pkt + 26);
+    uint32_t pkt_next_hop = ((pkt_src_ip & my_mask) == (my_ip & my_mask))
+                                ? pkt_src_ip
+                                : my_gw;
+    arp_learn(pkt_next_hop, pkt + 6);
 
     if (proto == 17) {
       uint8_t *udp = pkt + 14 + ihl;
@@ -212,7 +243,7 @@ void netif_rx_packet(uint8_t *pkt, int len) {
 
       uint8_t *tcp = pkt + 14 + ihl;
       int tcp_len = ip_total_len - ihl;
-      uint32_t src_ip = *(uint32_t *)(pkt + 26);
+      uint32_t src_ip = pkt_src_ip;
 
       extern void tcp_input(uint8_t *tcp, int len, uint32_t src_ip,
                             uint32_t dst_ip);

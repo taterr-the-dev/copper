@@ -96,7 +96,7 @@ void mouse_init(void) {
     mouse_write(0xF4);
 
     irq_register(12, mouse_irq);
-    pic_clear_mask(12);
+    irq_enable(12);
 
     con_puts("[PS2] Mouse initialized on IRQ 12\n");
 }

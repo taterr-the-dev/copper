@@ -26,5 +26,5 @@ CFILES += arch/x86/kernel/syscall.c \
           arch/x86/kernel/spinlock.c
 
 ifeq ($(CONFIG_LAPIC),y)
-    CFILES += arch/x86/kernel/lapic.c
+    CFILES += arch/x86/kernel/lapic.c arch/x86/kernel/ioapic.c
 endif

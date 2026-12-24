@@ -448,6 +448,16 @@ int execve(const char *path, char *const *argv, char *const *envp) {
 
   uint64_t old_cr3 = current->cr3;
   current->cr3 = (uint64_t)new_cr3;
+  memcpy(current->exe, k_path, strlen(k_path) + 1);
+  {
+    const char *base = k_path;
+    for (int j = 0; k_path[j]; j++) {
+      if (k_path[j] == '/')
+        base = &k_path[j + 1];
+    }
+    strncpy(current->name, base, sizeof(current->name) - 1);
+    current->name[sizeof(current->name) - 1] = '\0';
+  }
   current->ustack_va = USTACK_VA;
   current->ustack_np = USTACK_NP;
   for (int i = 0; i < USTACK_NP; i++) {

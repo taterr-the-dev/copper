@@ -78,9 +78,8 @@ void rtl8139_init() {
 
         uint8_t irq_line = pci_config_read32(bus, slot, 0, 0x3C) & 0xFF;
         irq_register(irq_line, rtl8139_irq);
-        extern void pic_clear_mask(uint8_t irq);
-        pic_clear_mask(irq_line);
-        pic_clear_mask(2);
+        irq_set_trigger(irq_line, 1, 1);
+        irq_enable(irq_line);
 
         con_puts("[RTL8139] Initialized and online!\n");
         return;

@@ -71,6 +71,15 @@ struct acpi_madt_lapic_override {
     uint64_t address;
 } __attribute__((packed));
 
+struct acpi_madt_interrupt_override {
+    uint8_t type;
+    uint8_t length;
+    uint8_t bus;
+    uint8_t source;
+    uint32_t gsi;
+    uint16_t flags;
+} __attribute__((packed));
+
 struct acpi_fadt {
     struct acpi_sdt_header header;
     uint32_t firmware_ctrl;
@@ -115,6 +124,14 @@ struct acpi_fadt {
 
 #define ACPI_MAX_CPUS MAX_CPUS
 #define ACPI_MAX_IOAPICS 8
+#define ACPI_MAX_IRQ_OVERRIDES 32
+
+struct acpi_irq_override {
+    uint8_t bus;
+    uint8_t source;
+    uint32_t gsi;
+    uint16_t flags;
+};
 
 struct acpi_info {
     uint64_t lapic_address;
@@ -123,6 +140,8 @@ struct acpi_info {
     int ioapic_count;
     uint32_t ioapic_addresses[ACPI_MAX_IOAPICS];
     uint32_t ioapic_gsi_bases[ACPI_MAX_IOAPICS];
+    int irq_override_count;
+    struct acpi_irq_override irq_overrides[ACPI_MAX_IRQ_OVERRIDES];
     struct acpi_generic_address pm1a_cnt;
     struct acpi_generic_address pm1b_cnt;
     struct acpi_generic_address pm1a_evt;

@@ -59,7 +59,8 @@ static uint16_t tcp_checksum(uint32_t src, uint32_t dst, uint8_t *tcp, int len) 
 
 static void send_tcp(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
                      uint32_t seq, uint32_t ack, uint8_t flags, uint8_t *data,
-                     int len, uint16_t window, uint8_t *opts, int opts_len) {
+                     int len, uint16_t window, uint8_t *opts, int opts_len,
+                     int resolve) {
   uint8_t pkt[1500];
   int tcp_hdr_len = 20 + opts_len;
   int tcp_len = tcp_hdr_len + len;
@@ -67,12 +68,17 @@ static void send_tcp(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
 
   uint8_t dst_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
   extern int arp_resolve(uint32_t ip, uint8_t *out_mac);
+  extern int arp_resolve_nonblock(uint32_t ip, uint8_t *out_mac);
   extern uint32_t my_mask, my_gw;
   uint32_t next_hop = dst_ip;
   if ((dst_ip & my_mask) != (my_ip & my_mask))
     next_hop = my_gw;
-  if (next_hop)
-    arp_resolve(next_hop, dst_mac);
+  if (next_hop) {
+    if (resolve)
+      arp_resolve(next_hop, dst_mac);
+    else
+      arp_resolve_nonblock(next_hop, dst_mac);
+  }
 
   memcpy(pkt, dst_mac, 6);
   extern uint8_t my_mac[6];
@@ -182,7 +188,7 @@ static void tcp_input_inner(uint8_t *tcp, int len, uint32_t src_ip,
   if (pcb->state == 2 && (flags & 0x12) == 0x12) {
     pcb->ack = seq + 1;
     uint16_t win = sizeof(pcb->rx_buf);
-    send_tcp(pcb->remote_ip, pcb->local_port, pcb->remote_port, pcb->seq, pcb->ack, 0x10, NULL, 0, win, NULL, 0);
+    send_tcp(pcb->remote_ip, pcb->local_port, pcb->remote_port, pcb->seq, pcb->ack, 0x10, NULL, 0, win, NULL, 0, 0);
     pcb->state = 3;
     return;
   }
@@ -207,7 +213,7 @@ static void tcp_input_inner(uint8_t *tcp, int len, uint32_t src_ip,
     new_pcb->listen_pcb = pcb - tcps;
 
     uint16_t win = sizeof(new_pcb->rx_buf);
-    send_tcp(src_ip, new_pcb->local_port, new_pcb->remote_port, new_pcb->seq, new_pcb->ack, 0x12, NULL, 0, win, NULL, 0);
+    send_tcp(src_ip, new_pcb->local_port, new_pcb->remote_port, new_pcb->seq, new_pcb->ack, 0x12, NULL, 0, win, NULL, 0, 0);
     new_pcb->seq++;
     return;
   }
@@ -228,13 +234,13 @@ static void tcp_input_inner(uint8_t *tcp, int len, uint32_t src_ip,
       }
       
       uint16_t win = sizeof(pcb->rx_buf) - pcb->rx_len;
-      send_tcp(src_ip, pcb->local_port, pcb->remote_port, pcb->seq, pcb->ack, 0x10, NULL, 0, win, NULL, 0);
+      send_tcp(src_ip, pcb->local_port, pcb->remote_port, pcb->seq, pcb->ack, 0x10, NULL, 0, win, NULL, 0, 0);
     }
     
     if (flags & 0x01) {
       pcb->ack++;
       uint16_t win = sizeof(pcb->rx_buf) - pcb->rx_len;
-      send_tcp(src_ip, pcb->local_port, pcb->remote_port, pcb->seq, pcb->ack, 0x10, NULL, 0, win, NULL, 0);
+      send_tcp(src_ip, pcb->local_port, pcb->remote_port, pcb->seq, pcb->ack, 0x10, NULL, 0, win, NULL, 0, 0);
       pcb->state = 4;
     }
   }
@@ -286,7 +292,7 @@ int tcp_connect(uint32_t dst_ip, uint16_t dst_port) {
   uint16_t win = sizeof(pcb->rx_buf);
   uint8_t mss_opt[4] = {2, 4, 0x05, 0xB4}; 
   
-  send_tcp(dst_ip, pcb->local_port, dst_port, pcb->seq, 0, 0x02, NULL, 0, win, mss_opt, 4);
+  send_tcp(dst_ip, pcb->local_port, dst_port, pcb->seq, 0, 0x02, NULL, 0, win, mss_opt, 4, 1);
   pcb->seq++;
   return new_idx;
 }
@@ -394,7 +400,7 @@ int tcp_write(int pcb_idx, void *buf, int len) {
   uint16_t win = sizeof(tcps[pcb_idx].rx_buf) - tcps[pcb_idx].rx_len;
   spin_unlock_irqrestore(&tcp_lock, flags);
 
-  send_tcp(rip, lp, rp, seq, ack, 0x18, buf, len, win, NULL, 0);
+  send_tcp(rip, lp, rp, seq, ack, 0x18, buf, len, win, NULL, 0, 1);
 
   spin_lock_irqsave(&tcp_lock, &flags);
   tcps[pcb_idx].seq += len;
@@ -408,7 +414,7 @@ void tcp_close(int pcb_idx) {
       uint16_t win = sizeof(tcps[pcb_idx].rx_buf) - tcps[pcb_idx].rx_len;
       send_tcp(tcps[pcb_idx].remote_ip, tcps[pcb_idx].local_port,
                tcps[pcb_idx].remote_port, tcps[pcb_idx].seq, tcps[pcb_idx].ack,
-               0x11, NULL, 0, win, NULL, 0);
+               0x11, NULL, 0, win, NULL, 0, 1);
       tcps[pcb_idx].seq++;
     }
     tcps[pcb_idx].used = 0;

@@ -72,6 +72,7 @@ struct task {
     uint32_t sgid;
     uint32_t rootlen;
     char root[256];
+    char exe[256];
     uint8_t fpu_raw[512 + 16];
     uint8_t fxs_raw[512 + 16];
 };
@@ -122,6 +123,7 @@ int wait4(int pid, int *status, int options, uint64_t *utime_out,
           uint64_t *stime_out);
 void fork_enter(void *f);
 void task_fpu_inherit(int pid);
+void task_exec_inherit(int pid);
 void do_exit(int code);
 int thread_create(void (*fn)(void *), void *arg, const char *name);
 void do_exit_group(int code);

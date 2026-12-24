@@ -48,7 +48,6 @@ void kbd_init(void) {
 
 void keyboard_irq(void) {
   uint8_t sc = inb(0x60);
-  outb(0x20, 0x20);
   if (sc == 0xE0) {
     e0_pressed = 1;
     return;

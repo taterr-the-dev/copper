@@ -14,6 +14,7 @@
 #include <kernel/smp.h>
 #ifdef CONFIG_LAPIC
 #include <kernel/lapic.h>
+#include <kernel/ioapic.h>
 #endif
 
 extern void timer_tick(void);
@@ -31,11 +32,91 @@ extern void put_u64(uint64_t v);
 
 typedef void (*irq_handler_t)(void);
 static irq_handler_t irq_handlers[16] = {0};
+static uint8_t irq_affinity[16] = {0};
+static uint8_t irq_active_low[16] = {0};
+static uint8_t irq_level[16] = {0};
+static uint8_t irq_polarity_fixed[16] = {0};
+static uint8_t irq_trigger_fixed[16] = {0};
 
 void irq_register(int irq, irq_handler_t handler) {
   if (irq >= 0 && irq < 16) {
     irq_handlers[irq] = handler;
   }
+}
+
+void irq_init(void) {
+  for (int i = 0; i < 16; i++) {
+    irq_affinity[i] = 0;
+    irq_active_low[i] = 0;
+    irq_level[i] = 0;
+    irq_polarity_fixed[i] = 0;
+    irq_trigger_fixed[i] = 0;
+  }
+  for (int i = 0; i < acpi.irq_override_count; i++) {
+    struct acpi_irq_override *o = &acpi.irq_overrides[i];
+    if (o->bus != 0 || o->source >= 16)
+      continue;
+    uint8_t pol = o->flags & 3;
+    uint8_t trig = (o->flags >> 2) & 3;
+    if (pol == 3) {
+      irq_active_low[o->source] = 1;
+      irq_polarity_fixed[o->source] = 1;
+    } else if (pol == 1) {
+      irq_active_low[o->source] = 0;
+      irq_polarity_fixed[o->source] = 1;
+    }
+    if (trig == 3) {
+      irq_level[o->source] = 1;
+      irq_trigger_fixed[o->source] = 1;
+    } else if (trig == 1) {
+      irq_level[o->source] = 0;
+      irq_trigger_fixed[o->source] = 1;
+    }
+  }
+}
+
+void irq_enable(int irq) {
+  if (irq < 0 || irq >= 16)
+    return;
+#ifdef CONFIG_LAPIC
+  if (ioapic_active() &&
+      ioapic_route_irq((uint32_t)irq, (uint8_t)(32 + irq), irq_affinity[irq],
+                       irq_active_low[irq], irq_level[irq], 0) == 0)
+    return;
+#endif
+  pic_clear_mask((uint8_t)irq);
+}
+
+void irq_disable(int irq) {
+  if (irq < 0 || irq >= 16)
+    return;
+#ifdef CONFIG_LAPIC
+  if (ioapic_active() &&
+      ioapic_mask_irq((uint32_t)irq) == 0)
+    return;
+#endif
+  pic_set_mask((uint8_t)irq);
+}
+
+int irq_set_affinity(int irq, uint32_t cpu) {
+  if (irq < 0 || irq >= 16 || cpu >= (uint32_t)acpi.cpu_count)
+    return -1;
+  irq_affinity[irq] = (uint8_t)cpu;
+#ifdef CONFIG_LAPIC
+  if (ioapic_active())
+    return ioapic_set_affinity_irq((uint32_t)irq, cpu);
+#endif
+  return 0;
+}
+
+int irq_set_trigger(int irq, int active_low, int level) {
+  if (irq < 0 || irq >= 16)
+    return -1;
+  if (!irq_polarity_fixed[irq])
+    irq_active_low[irq] = active_low ? 1 : 0;
+  if (!irq_trigger_fixed[irq])
+    irq_level[irq] = level ? 1 : 0;
+  return 0;
 }
 
 static int vector_to_signal(uint64_t vec) {
@@ -190,9 +271,15 @@ void isr_handler(struct int_frame *f) {
     if (acpi.initialized && irq == acpi.sci_interrupt) {
         acpi_sci_handler();
     }
-    pic_sendEOI(irq);
 #ifdef CONFIG_LAPIC
-    lapic_send_eoi();
+    if (ioapic_active()) {
+      lapic_send_eoi();
+    } else {
+      pic_sendEOI(irq);
+      lapic_send_eoi();
+    }
+#else
+    pic_sendEOI(irq);
 #endif
   }
 

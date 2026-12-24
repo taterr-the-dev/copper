@@ -367,6 +367,22 @@ void task_fpu_inherit(int pid) {
   } while (t != start);
   spin_unlock_irqrestore(&sched_lock, flags);
 }
+void task_exec_inherit(int pid) {
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  struct task *t = current->next, *start = t;
+  do {
+    if ((int)t->pid == pid) {
+      memcpy(t->exe, current->exe, sizeof(t->exe));
+      strncpy(t->name, current->name, sizeof(t->name) - 1);
+      t->name[sizeof(t->name) - 1] = '\0';
+      break;
+    }
+    t = t->next;
+  } while (t != start);
+  spin_unlock_irqrestore(&sched_lock, flags);
+}
+
 void sched_finish_switch(void) {
   struct percpu *pc = this_cpu();
   struct task *prev = pc->switch_prev;
