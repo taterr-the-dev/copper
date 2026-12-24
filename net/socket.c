@@ -6,6 +6,7 @@
 #include <kernel/string.h>
 #include <kernel/syscall.h>
 #include <kernel/types.h>
+#include <kernel/fd.h>
 
 #ifdef CONFIG_NET
 
@@ -34,13 +35,6 @@ struct sockaddr_in {
   uint8_t sin_zero[8];
 };
 
-struct fdent {
-  int used;
-  struct fs_file f;
-  char path[128];
-  int dir_idx;
-  int flags;
-};
 extern struct fdent *fdtable_of(void);
 
 extern int tcp_listen(uint16_t port);
@@ -100,36 +94,50 @@ int64_t sys_socket(int domain, int type, int protocol) {
   if (type != 2 && type != 1)
     return -ESOCKTNOSUPPORT;
 
+  int tgid = current ? current->tgid : 0;
   struct fdent *fdt = fdtable_of();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(tgid), &flags);
   for (int i = 3; i < 64; i++) {
     if (!fdt[i].used) {
       fdt[i].used = 1;
       strcpy(fdt[i].path, type == 2 ? "/net/udp/0" : "/net/tcp/0");
       fdt[i].flags = 0;
       tcp_pcbs[i] = -1;
+      spin_unlock_irqrestore(fd_lock_of(tgid), flags);
       return i;
     }
   }
+  spin_unlock_irqrestore(fd_lock_of(tgid), flags);
   return -EMFILE;
 }
 
 int64_t sys_bind(int fd, const struct sockaddr_in *addr, int addrlen) {
   (void)addrlen;
-  struct fdent *fdt = fdtable_of();
-  if (fd < 0 || fd >= 64 || !fdt[fd].used)
+  if (fd < 0 || fd >= 64)
     return -EBADF;
-  if (strncmp(fdt[fd].path, "/net/udp/", 9) != 0 &&
-      strncmp(fdt[fd].path, "/net/tcp/", 9) != 0)
-    return -ENOTSOCK;
-
+  int tgid = current ? current->tgid : 0;
   uint16_t port = (addr->sin_port >> 8) | (addr->sin_port << 8);
   char port_str[10];
   port_to_str(port_str, port);
 
+  struct fdent *fdt = fdtable_of();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(tgid), &flags);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+    return -EBADF;
+  }
+  if (strncmp(fdt[fd].path, "/net/udp/", 9) != 0 &&
+      strncmp(fdt[fd].path, "/net/tcp/", 9) != 0) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+    return -ENOTSOCK;
+  }
   strcpy(fdt[fd].path, strncmp(fdt[fd].path, "/net/udp/", 9) == 0
                            ? "/net/udp/"
                            : "/net/tcp/");
   strcat(fdt[fd].path, port_str);
+  spin_unlock_irqrestore(fd_lock_of(tgid), flags);
   return 0;
 }
 
@@ -137,13 +145,22 @@ int64_t sys_sendto(int fd, const void *buf, size_t len, int flags,
                    const struct sockaddr_in *dest_addr, int addrlen) {
   (void)flags;
   (void)addrlen;
-  struct fdent *fdt = fdtable_of();
-  if (fd < 0 || fd >= 64 || !fdt[fd].used)
+  if (fd < 0 || fd >= 64)
     return -EBADF;
-  if (strncmp(fdt[fd].path, "/net/udp/", 9) != 0)
+  int tgid = current ? current->tgid : 0;
+  struct fdent *fdt = fdtable_of();
+  uint64_t fl;
+  spin_lock_irqsave(fd_lock_of(tgid), &fl);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -EBADF;
+  }
+  if (strncmp(fdt[fd].path, "/net/udp/", 9) != 0) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -ENOTSOCK;
-
+  }
   int src_port = str_to_port(fdt[fd].path + 9);
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
   uint16_t dst_port = (dest_addr->sin_port >> 8) | (dest_addr->sin_port << 8);
   uint32_t dst_ip = dest_addr->sin_addr;
 
@@ -154,13 +171,22 @@ int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,
                      struct sockaddr_in *src_addr, int *addrlen) {
   (void)flags;
   (void)addrlen;
-  struct fdent *fdt = fdtable_of();
-  if (fd < 0 || fd >= 64 || !fdt[fd].used)
+  if (fd < 0 || fd >= 64)
     return -EBADF;
-  if (strncmp(fdt[fd].path, "/net/udp/", 9) != 0)
+  int tgid = current ? current->tgid : 0;
+  struct fdent *fdt = fdtable_of();
+  uint64_t fl;
+  spin_lock_irqsave(fd_lock_of(tgid), &fl);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -EBADF;
+  }
+  if (strncmp(fdt[fd].path, "/net/udp/", 9) != 0) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -ENOTSOCK;
-
+  }
   int port = str_to_port(fdt[fd].path + 9);
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
   while (1) {
     struct udp_packet *pkt = net_recv_udp(port);
     if (pkt) {
@@ -182,13 +208,22 @@ int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,
 
 int64_t sys_listen(int fd, int backlog) {
   (void)backlog;
-  struct fdent *fdt = fdtable_of();
-  if (fd < 0 || fd >= 64 || !fdt[fd].used)
+  if (fd < 0 || fd >= 64)
     return -EBADF;
-  if (strncmp(fdt[fd].path, "/net/tcp/", 9) != 0)
+  int tgid = current ? current->tgid : 0;
+  struct fdent *fdt = fdtable_of();
+  uint64_t fl;
+  spin_lock_irqsave(fd_lock_of(tgid), &fl);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -EBADF;
+  }
+  if (strncmp(fdt[fd].path, "/net/tcp/", 9) != 0) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -ENOTSOCK;
-
+  }
   int port = str_to_port(fdt[fd].path + 9);
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
   tcp_pcbs[fd] = tcp_listen(port);
   return tcp_pcbs[fd] >= 0 ? 0 : -1;
 }
@@ -196,54 +231,92 @@ int64_t sys_listen(int fd, int backlog) {
 int64_t sys_accept(int fd, void *addr, int *addrlen) {
   (void)addr;
   (void)addrlen;
-  struct fdent *fdt = fdtable_of();
-  if (fd < 0 || fd >= 64 || !fdt[fd].used)
+  if (fd < 0 || fd >= 64)
     return -EBADF;
-  if (tcp_pcbs[fd] < 0)
+  int tgid = current ? current->tgid : 0;
+  struct fdent *fdt = fdtable_of();
+  uint64_t fl;
+  spin_lock_irqsave(fd_lock_of(tgid), &fl);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -EBADF;
+  }
+  int listen_pcb = tcp_pcbs[fd];
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+  if (listen_pcb < 0)
     return -EINVAL;
 
-  int pcb_idx = tcp_accept(tcp_pcbs[fd]);
+  int pcb_idx = tcp_accept(listen_pcb);
   if (pcb_idx < 0)
     return -EINTR;
 
+  spin_lock_irqsave(fd_lock_of(tgid), &fl);
   for (int i = 3; i < 64; i++) {
     if (!fdt[i].used) {
       fdt[i].used = 1;
       strcpy(fdt[i].path, "/net/tcp/est");
       tcp_pcbs[i] = pcb_idx;
+      spin_unlock_irqrestore(fd_lock_of(tgid), fl);
       return i;
     }
   }
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
   return -EMFILE;
 }
 
 int64_t sys_tcp_read(int fd, void *buf, size_t len) {
-  struct fdent *fdt = fdtable_of();
-  if (fd < 0 || fd >= 64 || !fdt[fd].used)
+  if (fd < 0 || fd >= 64)
     return -EBADF;
-  if (tcp_pcbs[fd] < 0)
+  int tgid = current ? current->tgid : 0;
+  struct fdent *fdt = fdtable_of();
+  uint64_t fl;
+  spin_lock_irqsave(fd_lock_of(tgid), &fl);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -EBADF;
+  }
+  int pcb = tcp_pcbs[fd];
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+  if (pcb < 0)
     return -EINVAL;
-  return tcp_read(tcp_pcbs[fd], buf, len);
+  return tcp_read(pcb, buf, len);
 }
 
 int64_t sys_tcp_write(int fd, const void *buf, size_t len) {
-  struct fdent *fdt = fdtable_of();
-  if (fd < 0 || fd >= 64 || !fdt[fd].used)
+  if (fd < 0 || fd >= 64)
     return -EBADF;
-  if (tcp_pcbs[fd] < 0)
+  int tgid = current ? current->tgid : 0;
+  struct fdent *fdt = fdtable_of();
+  uint64_t fl;
+  spin_lock_irqsave(fd_lock_of(tgid), &fl);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -EBADF;
+  }
+  int pcb = tcp_pcbs[fd];
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+  if (pcb < 0)
     return -EINVAL;
-  return tcp_write(tcp_pcbs[fd], (void *)buf, len);
+  return tcp_write(pcb, (void *)buf, len);
 }
 
 int64_t sys_connect(int fd, const void *addr, int addrlen) {
   (void)addrlen;
+  if (fd < 0 || fd >= 64)
+    return -EBADF;
+  int tgid = current ? current->tgid : 0;
   struct fdent *fdt = fdtable_of();
-  if (fd < 0 || fd >= 64 || !fdt[fd].used) {
+  uint64_t fl;
+  spin_lock_irqsave(fd_lock_of(tgid), &fl);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -EBADF;
   }
   if (strncmp(fdt[fd].path, "/net/tcp/", 9) != 0) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -ENOTSOCK;
   }
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
   const struct sockaddr_in *sin = addr;
   uint32_t dst_ip = sin->sin_addr;
   uint16_t dst_port = (sin->sin_port >> 8) | (sin->sin_port << 8);
@@ -252,7 +325,10 @@ int64_t sys_connect(int fd, const void *addr, int addrlen) {
   int pcb_idx = tcp_connect(dst_ip, dst_port);
   if (pcb_idx < 0)
     return -ECONNREFUSED;
-  tcp_pcbs[fd] = pcb_idx;
+  spin_lock_irqsave(fd_lock_of(tgid), &fl);
+  if (fdt[fd].used)
+    tcp_pcbs[fd] = pcb_idx;
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
   int wait_ret = tcp_wait_connect(pcb_idx);
   return wait_ret;
 }

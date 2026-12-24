@@ -37,6 +37,7 @@ void tlb_service_pending(void) {
 }
 
 void tlb_shootdown(uint64_t cr3, uint64_t va) {
+    uint64_t flags = irq_save();
     cr3 &= ~0xFFFULL;
     if (va != TLB_SHOOT_ALL)
         va &= ~0xFFFULL;
@@ -52,7 +53,6 @@ void tlb_shootdown(uint64_t cr3, uint64_t va) {
             targets |= 1ULL << c;
     }
 
-    uint64_t flags = irq_save();
     while (!spin_trylock(&tlb_lock)) {
         tlb_service_pending();
         __builtin_ia32_pause();

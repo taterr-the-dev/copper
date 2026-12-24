@@ -104,10 +104,13 @@ struct ksigaction {
 #define CLONE_CHILD_CLEARTID 0x00200000UL
 #define CLONE_CHILD_SETTID   0x01000000UL
 
-#define current (this_cpu()->current)
+#define current (percpu_current())
 void scheduler_init(void);
 void sched_init_cpu(uint32_t cpu);
 int kthread_create(void (*fn)(void *), void *arg, const char *name);
+int kthread_create_paused(void (*fn)(void *), void *arg, const char *name);
+int thread_create_paused(void (*fn)(void *), void *arg, const char *name);
+void task_start(int pid);
 void schedule(void);
 void sched_finish_switch(void);
 void sched_preempt_check(void);
@@ -124,7 +127,7 @@ int thread_create(void (*fn)(void *), void *arg, const char *name);
 void do_exit_group(int code);
 int futex_op(uint32_t *uaddr, int op, uint32_t val, uint64_t timeout, uint32_t *uaddr2, uint32_t val3);
 int futex_wake_key(uint64_t cr3, uint64_t addr, int n, uint32_t bitset);
-struct ksigaction *sigact_slot(int sig);
+void proc_sigaction(int sig, const struct ksigaction *newa, struct ksigaction *olda);
 void proc_inherit_signals(int child_pid);
 void proc_exec_prepare(void);
 int proc_tgkill(int tgid, int tid, int sig);

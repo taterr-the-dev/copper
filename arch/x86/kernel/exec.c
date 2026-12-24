@@ -147,15 +147,6 @@ static uint64_t copy_str_to_user(uint64_t *frames, int num_frames,
   return user_addr;
 }
 
-void close_cloexec_fds(int pid) {
-  if (pid < 0 || pid >= MAX_PROCS) return;
-  for (int i = 3; i < MAXFD; i++) {
-    if (fdtables[pid][i].used && (fdtables[pid][i].flags & O_CLOEXEC)) {
-      sys_closefd(i);
-    }
-  }
-}
-
 static int exec_abort(uint64_t saved_cr3, uint64_t *new_cr3, int rc) {
   __asm__ volatile("mov %0,%%cr3" ::"r"(saved_cr3) : "memory");
   vm_free_as(new_cr3);

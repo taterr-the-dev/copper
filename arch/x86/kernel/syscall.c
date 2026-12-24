@@ -15,6 +15,26 @@
 #include <kernel/acpi.h>
 #include <kernel/fd.h>
 struct fdent fdtables[MAX_PROCS][MAXFD];
+static spinlock_t fd_locks[MAX_PROCS] __attribute__((aligned(64)));
+static int fd_locks_ready;
+void fd_locks_init(void) {
+  if (__atomic_load_n(&fd_locks_ready, __ATOMIC_ACQUIRE))
+    return;
+  for (int i = 0; i < MAX_PROCS; i++)
+    spinlock_init(&fd_locks[i]);
+  __atomic_store_n(&fd_locks_ready, 1, __ATOMIC_RELEASE);
+}
+spinlock_t *fd_lock_of(int pid) {
+  if (pid < 0 || pid >= MAX_PROCS)
+    pid = 0;
+  return &fd_locks[pid];
+}
+static inline int fd_tgid(void) {
+  int p = current ? current->tgid : 0;
+  if (p < 0 || p >= MAX_PROCS)
+    p = 0;
+  return p;
+}
 extern volatile uint64_t timer_ticks;
 #ifdef CONFIG_TTY
 #include <kernel/tty.h>
@@ -381,10 +401,11 @@ const char *proc_get_fd_path(int fd) {
     return NULL;
   return ft[fd].path;
 }
-static int fd_alloc(void) {
+static int fd_alloc_locked(void) {
+  struct fdent *ft = fdtable_of();
   for (int i = 3; i < MAXFD; i++)
-    if (!fdtable[i].used) {
-      fdtable[i].used = 1;
+    if (!ft[i].used) {
+      ft[i].used = 1;
       return i;
     }
   return -EMFILE;
@@ -396,19 +417,24 @@ static void epoll_release(int tgid, int fd);
 int proc_get_task_fd_path(int pid, int fd, char *buf, size_t sz) {
   if (pid < 0 || pid >= MAX_PROCS)
     return -1;
-  if (fd < 0 || fd >= MAXFD)
+  if (fd < 0 || fd >= MAXFD || sz == 0)
     return -1;
-  if (!fdtables[pid][fd].used)
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
     return -1;
-
+  }
   strncpy(buf, fdtables[pid][fd].path, sz);
   buf[sz - 1] = '\0';
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
   return 0;
 }
 
 void setup_std_fds(int pid) {
   if (pid < 0 || pid >= MAX_PROCS)
     return;
+  fd_locks_init();
 
 #ifdef CONFIG_TTY
   if (!console_tty) {
@@ -417,33 +443,24 @@ void setup_std_fds(int pid) {
   }
 #endif
 
-  struct fs_file f;
-  if (vfs_open("/dev/stdin", &f) == 0) {
-    fdtables[pid][0].f = f;
+  static const char *std_paths[3] = {"/dev/stdin", "/dev/stdout",
+                                     "/dev/stderr"};
+  for (int i = 0; i < 3; i++) {
+    struct fs_file f;
+    if (vfs_open(std_paths[i], &f) != 0)
+      continue;
 #ifdef CONFIG_TTY
-    fdtables[pid][0].f.tty = console_tty;
+    f.tty = console_tty;
 #endif
-    fdtables[pid][0].used = 1;
-    copy_str(fdtables[pid][0].path, "/dev/stdin", 128);
-    fdtables[pid][0].dir_idx = 0;
-  }
-  if (vfs_open("/dev/stdout", &f) == 0) {
-    fdtables[pid][1].f = f;
-#ifdef CONFIG_TTY
-    fdtables[pid][1].f.tty = console_tty;
-#endif
-    fdtables[pid][1].used = 1;
-    copy_str(fdtables[pid][1].path, "/dev/stdout", 128);
-    fdtables[pid][1].dir_idx = 0;
-  }
-  if (vfs_open("/dev/stderr", &f) == 0) {
-    fdtables[pid][2].f = f;
-#ifdef CONFIG_TTY
-    fdtables[pid][2].f.tty = console_tty;
-#endif
-    fdtables[pid][2].used = 1;
-    copy_str(fdtables[pid][2].path, "/dev/stderr", 128);
-    fdtables[pid][2].dir_idx = 0;
+    uint64_t flags;
+    spin_lock_irqsave(fd_lock_of(pid), &flags);
+    struct fdent *e = &fdtables[pid][i];
+    memset(e, 0, sizeof(struct fdent));
+    e->f = f;
+    e->used = 1;
+    copy_str(e->path, std_paths[i], 128);
+    e->dir_idx = 0;
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
   }
 }
 
@@ -454,41 +471,43 @@ static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
   char full_path[256];
   resolve_path(p, full_path, sizeof(full_path));
   if (strcmp(full_path, "/dev/ptmx") == 0) {
-    int i = fd_alloc();
+    int pid = fd_tgid();
+    uint64_t flags;
+    spin_lock_irqsave(fd_lock_of(pid), &flags);
+    int i = fd_alloc_locked();
+    if (i >= 0) {
+      memset(&fdtables[pid][i], 0, sizeof(struct fdent));
+      fdtables[pid][i].used = 1;
+    }
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
     if (i < 0)
       return i;
 
     struct tty *master = pty_get_master();
     if (!master) {
-      fdtable[i].used = 0;
+      spin_lock_irqsave(fd_lock_of(pid), &flags);
+      memset(&fdtables[pid][i], 0, sizeof(struct fdent));
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
       return -ENOMEM;
     }
 
-    fdtable[i].used = 1;
-    fdtable[i].f.tty = master;
-    fdtable[i].f.mode = 0020666;
-    copy_str(fdtable[i].path, "/dev/ptmx", 128);
+    spin_lock_irqsave(fd_lock_of(pid), &flags);
+    struct fdent *e = &fdtables[pid][i];
+    memset(e, 0, sizeof(struct fdent));
+    e->used = 1;
+    e->flags = fl;
+    e->f.tty = master;
+    e->f.mode = 0020666;
+    copy_str(e->path, "/dev/ptmx", 128);
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
     return i;
   }
-  int i = fd_alloc();
-  if (i < 0)
-    return i;
-  memset(&fdtable[i], 0, sizeof(struct fdent));
-  fdtable[i].used = 1;
-  fdtable[i].flags = fl;
+
+  struct fdent ne;
+  memset(&ne, 0, sizeof(ne));
+  ne.flags = fl;
 
 #ifdef CONFIG_TTY
-  if (strcmp(full_path, "/dev/ptmx") == 0) {
-    struct tty *master = pty_get_master();
-    if (!master) {
-      fdtable[i].used = 0;
-      return -ENOMEM;
-    }
-    fdtable[i].f.tty = master;
-    fdtable[i].f.mode = 0020666;
-    copy_str(fdtable[i].path, full_path, 128);
-    return i;
-  }
   if (strcmp(full_path, "/dev/console") == 0 ||
       strcmp(full_path, "/dev/tty") == 0 ||
       strcmp(full_path, "/dev/stdin") == 0 ||
@@ -499,9 +518,8 @@ static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
       static struct tty_ops console_ops = {.write = (void *)console_tty_write};
       console_tty = tty_alloc("console", &console_ops);
     }
-    if (console_tty) {
-      fdtable[i].f.tty = console_tty;
-    }
+    if (console_tty)
+      ne.f.tty = console_tty;
   }
 #endif
 
@@ -510,16 +528,13 @@ static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
     if (cr != 0) {
       if (cr == -EEXIST && !(fl & O_EXCL)) {
       } else {
-        fdtable[i].used = 0;
         return cr;
       }
     }
   }
 
-  if (vfs_open(full_path, &fdtable[i].f)) {
-    fdtable[i].used = 0;
+  if (vfs_open(full_path, &ne.f))
     return -ENOENT;
-  }
 
   int am = 4;
   if ((fl & 3) == 1)
@@ -528,18 +543,16 @@ static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
     am = 6;
   if (fl & O_TRUNC)
     am |= 2;
-  if (!vfs_check_perm(&fdtable[i].f, am)) {
-    vfs_close(&fdtable[i].f);
-    fdtable[i].used = 0;
+  if (!vfs_check_perm(&ne.f, am)) {
+    vfs_close(&ne.f);
     return -EACCES;
   }
 
-  if ((fl & O_TRUNC) && (fl & 3) && fdtable[i].f.ops && fdtable[i].f.ops->truncate &&
-      (fdtable[i].f.mode & 0170000) == 0100000) {
-    int tr = vfs_truncate(&fdtable[i].f, 0);
+  if ((fl & O_TRUNC) && (fl & 3) && ne.f.ops && ne.f.ops->truncate &&
+      (ne.f.mode & 0170000) == 0100000) {
+    int tr = vfs_truncate(&ne.f, 0);
     if (tr) {
-      vfs_close(&fdtable[i].f);
-      fdtable[i].used = 0;
+      vfs_close(&ne.f);
       return tr;
     }
   }
@@ -554,40 +567,73 @@ static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
       static struct tty_ops console_ops = {.write = (void *)console_tty_write};
       console_tty = tty_alloc("console", &console_ops);
     }
-    fdtable[i].f.tty = console_tty;
+    ne.f.tty = console_tty;
   }
 #endif
 
-  copy_str(fdtable[i].path, full_path, 128);
-  fdtable[i].dir_idx = 0;
+  copy_str(ne.path, full_path, 128);
+  ne.dir_idx = 0;
+  ne.used = 1;
+
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  int i = fd_alloc_locked();
+  if (i < 0) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    vfs_close(&ne.f);
+    return i;
+  }
+  fdtables[pid][i] = ne;
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
   return i;
 }
 static int64_t sys_readfd(int fd, void *b, size_t n) {
-  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
   if (!access_ok(b, n))
     return -EFAULT;
-  if (current && current->sig_pending) {
+  if (current &&
+      __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE)) {
     return -EINTR;
   }
+  int pid = fd_tgid();
+  uint64_t flags;
+  char path[128];
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -EBADF;
+  }
 #ifdef CONFIG_TTY
-  if (fdtable[fd].f.tty) {
-    int ret = tty_read((struct tty *)fdtable[fd].f.tty, (char *)b, n);
-    if (ret == 0 && current && current->sig_pending) {
+  if (fdtables[pid][fd].f.tty) {
+    struct tty *tty = (struct tty *)fdtables[pid][fd].f.tty;
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    int ret = tty_read(tty, (char *)b, n);
+    if (ret == 0 && current &&
+        __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE)) {
       return -EINTR;
     }
     return ret;
   }
 #endif
-  if (strcmp(fdtable[fd].path, "/pipe/read") == 0) {
-    struct pipe_buf *pb = fdtable[fd].f.priv;
+  copy_str(path, fdtables[pid][fd].path, 128);
+  if (strcmp(path, "/dev/mice") == 0 ||
+      strcmp(path, "/dev/input/mice") == 0) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return vfs_read(&fdtables[pid][fd].f, b, n);
+  }
+  if (strcmp(path, "/pipe/read") == 0) {
+    struct pipe_buf *pb = fdtables[pid][fd].f.priv;
+    int nonblock = (fdtables[pid][fd].flags & O_NONBLOCK) != 0;
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
     if (!pb)
       return 0;
     
     if (pb->count == 0) {
       if (pb->write_closed)
         return 0;
-      if (fdtable[fd].flags & O_NONBLOCK)
+      if (nonblock)
         return -EAGAIN;
       while (pb->count == 0) {
         if (pb->write_closed)
@@ -612,89 +658,148 @@ static int64_t sys_readfd(int fd, void *b, size_t n) {
   }
 
 #ifdef CONFIG_NET
-  if (strncmp(fdtable[fd].path, "/net/tcp/", 9) == 0) {
+  if (strncmp(path, "/net/tcp/", 9) == 0) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
     return sys_tcp_read(fd, b, n);
   }
 #endif
-  int64_t ret = vfs_read(&fdtable[fd].f, b, n);
+  size_t chunk = n > 65536 ? 65536 : n;
+  void *tmp = kmalloc(chunk ? chunk : 1);
+  if (!tmp) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -ENOMEM;
+  }
+  int64_t ret = vfs_read(&fdtables[pid][fd].f, tmp, chunk);
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+  if (ret > 0)
+    memcpy(b, tmp, (size_t)ret);
+  kfree(tmp);
   return ret;
 }
 
 static int64_t sys_writefd(int fd, const char *b, size_t n) {
-  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
   if (!access_ok(b, n))
     return -EFAULT;
+  int pid = fd_tgid();
+  for (;;) {
+    uint64_t flags;
+    char path[128];
+    spin_lock_irqsave(fd_lock_of(pid), &flags);
+    if (!fdtables[pid][fd].used) {
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      return -EBADF;
+    }
 #ifdef CONFIG_TTY
-  if (fdtable[fd].f.tty) {
-    return tty_write((struct tty *)fdtable[fd].f.tty, b, n);
-  }
+    if (fdtables[pid][fd].f.tty) {
+      struct tty *tty = (struct tty *)fdtables[pid][fd].f.tty;
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      return tty_write(tty, b, n);
+    }
 #endif
-  if (strcmp(fdtable[fd].path, "/pipe/write") == 0) {
-    struct pipe_buf *pb = fdtable[fd].f.priv;
-    if (!pb)
-      return -EPIPE;
-    
-    if (fdtable[fd].flags & O_NONBLOCK) {
-      if (pb->count == 4096)
-        return -EAGAIN;
-      size_t space = 4096 - pb->count;
-      size_t to_write = n;
-      if (to_write > space)
-        to_write = space;
-      if (to_write == 0)
-        return -EAGAIN;
-      
-      const char *src = b;
-      for (size_t i = 0; i < to_write; i++) {
-        pb->data[pb->write_pos] = src[i];
-        pb->write_pos = (pb->write_pos + 1) % 4096;
-      }
-      pb->count += to_write;
-      return to_write;
-    }
-    
-    size_t written = 0;
-    while (written < n) {
-      while (pb->count == 4096) {
-        if (signal_interrupt())
-          return written ? (int64_t)written : -EINTR;
-        yield();
+    copy_str(path, fdtables[pid][fd].path, 128);
+    if (strcmp(path, "/pipe/write") == 0) {
+      struct pipe_buf *pb = fdtables[pid][fd].f.priv;
+      int nonblock = (fdtables[pid][fd].flags & O_NONBLOCK) != 0;
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      if (!pb)
+        return -EPIPE;
+
+      if (nonblock) {
+        if (pb->count == 4096)
+          return -EAGAIN;
+        size_t space = 4096 - pb->count;
+        size_t to_write = n;
+        if (to_write > space)
+          to_write = space;
+        if (to_write == 0)
+          return -EAGAIN;
+
+        const char *src = b;
+        for (size_t i = 0; i < to_write; i++) {
+          pb->data[pb->write_pos] = src[i];
+          pb->write_pos = (pb->write_pos + 1) % 4096;
+        }
+        pb->count += to_write;
+        return to_write;
       }
 
-      size_t space = 4096 - pb->count;
-      size_t to_write = n - written;
-      if (to_write > space)
-        to_write = space;
+      size_t written = 0;
+      while (written < n) {
+        while (pb->count == 4096) {
+          if (signal_interrupt())
+            return written ? (int64_t)written : -EINTR;
+          yield();
+        }
 
-      const char *src = b + written;
-      for (size_t i = 0; i < to_write; i++) {
-        pb->data[pb->write_pos] = src[i];
-        pb->write_pos = (pb->write_pos + 1) % 4096;
+        size_t space = 4096 - pb->count;
+        size_t to_write = n - written;
+        if (to_write > space)
+          to_write = space;
+
+        const char *src = b + written;
+        for (size_t i = 0; i < to_write; i++) {
+          pb->data[pb->write_pos] = src[i];
+          pb->write_pos = (pb->write_pos + 1) % 4096;
+        }
+        pb->count += to_write;
+        written += to_write;
       }
-      pb->count += to_write;
-      written += to_write;
+      return written;
     }
-    return written;
-  }
-
-  if (fdtable[fd].flags & O_APPEND) {
-    struct fs_file temp_f;
-    if (vfs_open(fdtable[fd].path, &temp_f) == 0) {
-      fdtable[fd].f.pos = temp_f.size;
-      fdtable[fd].f.size = temp_f.size;
-      vfs_close(&temp_f);
-    } else {
-      fdtable[fd].f.pos = fdtable[fd].f.size;
-    }
-  }
 
 #ifdef CONFIG_NET
-  if (strncmp(fdtable[fd].path, "/net/tcp/", 9) == 0) {
-    return sys_tcp_write(fd, b, n);
-  }
+    if (strncmp(path, "/net/tcp/", 9) == 0) {
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      return sys_tcp_write(fd, b, n);
+    }
 #endif
-  return vfs_write(&fdtable[fd].f, b, n);
+    size_t chunk = n > 65536 ? 65536 : n;
+    int append = (fdtables[pid][fd].flags & O_APPEND) != 0;
+    void *tmp = kmalloc(chunk ? chunk : 1);
+    if (!tmp) {
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      return -ENOMEM;
+    }
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    memcpy(tmp, b, chunk);
+    uint64_t append_size = 0;
+    int append_ok = 0;
+    if (append) {
+      struct fs_file temp_f;
+      if (vfs_open(path, &temp_f) == 0) {
+        append_size = temp_f.size;
+        vfs_close(&temp_f);
+        append_ok = 1;
+      }
+    }
+    spin_lock_irqsave(fd_lock_of(pid), &flags);
+    if (!fdtables[pid][fd].used) {
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      kfree(tmp);
+      return -EBADF;
+    }
+    char cur_path[128];
+    copy_str(cur_path, fdtables[pid][fd].path, 128);
+    if (fdtables[pid][fd].f.tty || strcmp(cur_path, path) != 0) {
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      kfree(tmp);
+      continue;
+    }
+    if (append) {
+      if (append_ok) {
+        fdtables[pid][fd].f.pos = append_size;
+        fdtables[pid][fd].f.size = append_size;
+      } else {
+        fdtables[pid][fd].f.pos = fdtables[pid][fd].f.size;
+      }
+    }
+    int64_t ret = vfs_write(&fdtables[pid][fd].f, tmp, chunk);
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    kfree(tmp);
+    return ret;
+  }
 }
 
 void cleanup_process_fds(int pid) {
@@ -704,46 +809,47 @@ void cleanup_process_fds(int pid) {
   extern struct tty *console_tty;
 
   for (int i = 0; i < MAXFD; i++) {
-    if (fdtables[pid][i].used) {
-      if (strcmp(fdtables[pid][i].path, "/epoll") == 0)
-        epoll_release(pid, i);
-      else
-        epoll_forget_fd(pid, i);
-      if (fdtables[pid][i].f.tty == console_tty) {
-        fdtables[pid][i].used = 0;
-        continue; 
-      }
-
-      if (strcmp(fdtables[pid][i].path, "/pipe/read") == 0) {
-        struct pipe_buf *pb = fdtables[pid][i].f.priv;
-        if (pb)
-          pb->read_refs--;
-      }
-      if (strcmp(fdtables[pid][i].path, "/pipe/write") == 0) {
-        struct pipe_buf *pb = fdtables[pid][i].f.priv;
-        if (pb) {
-          pb->write_refs--;
-          if (pb->write_refs == 0) {
-            pb->write_closed = 1;
-          }
-        }
-      }
-      vfs_close(&fdtables[pid][i].f);
-      fdtables[pid][i].used = 0;
+    struct fdent e;
+    uint64_t flags;
+    spin_lock_irqsave(fd_lock_of(pid), &flags);
+    if (!fdtables[pid][i].used) {
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      continue;
     }
+    e = fdtables[pid][i];
+    memset(&fdtables[pid][i], 0, sizeof(struct fdent));
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+
+    if (strcmp(e.path, "/epoll") == 0)
+      epoll_release(pid, i);
+    else
+      epoll_forget_fd(pid, i);
+    if (e.f.tty == console_tty)
+      continue;
+
+    if (strcmp(e.path, "/pipe/read") == 0) {
+      struct pipe_buf *pb = e.f.priv;
+      if (pb)
+        pb->read_refs--;
+    }
+    if (strcmp(e.path, "/pipe/write") == 0) {
+      struct pipe_buf *pb = e.f.priv;
+      if (pb) {
+        pb->write_refs--;
+        if (pb->write_refs == 0)
+          pb->write_closed = 1;
+      }
+    }
+    vfs_close(&e.f);
   }
 }
 
-int64_t sys_closefd(int fd) {
-  if (fd < 3)
-    return 0;
-  if (!fdtable[fd].used)
-    return -EBADF;
-  if (strcmp(fdtable[fd].path, "/pipe/read") == 0 ||
-      strcmp(fdtable[fd].path, "/pipe/write") == 0) {
-    struct pipe_buf *pb = fdtable[fd].f.priv;
+static void fd_close_entry(int tgid, int fd, struct fdent *e) {
+  if (strcmp(e->path, "/pipe/read") == 0 ||
+      strcmp(e->path, "/pipe/write") == 0) {
+    struct pipe_buf *pb = e->f.priv;
     if (pb) {
-      if (strcmp(fdtable[fd].path, "/pipe/write") == 0) {
+      if (strcmp(e->path, "/pipe/write") == 0) {
         pb->write_refs--;
         if (pb->write_refs == 0)
           pb->write_closed = 1;
@@ -753,11 +859,11 @@ int64_t sys_closefd(int fd) {
       pb->refs--;
       if (pb->refs == 0)
         kfree(pb);
-      fdtable[fd].f.priv = NULL;
+      e->f.priv = NULL;
     }
   }
 #ifdef CONFIG_NET
-  if (strncmp(fdtable[fd].path, "/net/tcp/", 9) == 0) {
+  if (strncmp(e->path, "/net/tcp/", 9) == 0) {
     extern void tcp_close(int);
     extern int tcp_get_pcb(int);
     int pcb = tcp_get_pcb(fd);
@@ -765,26 +871,75 @@ int64_t sys_closefd(int fd) {
       tcp_close(pcb);
   }
 #endif
-  int tgid = current ? current->tgid : 0;
-  if (strcmp(fdtable[fd].path, "/epoll") == 0)
+  if (strcmp(e->path, "/epoll") == 0)
     epoll_release(tgid, fd);
   else
     epoll_forget_fd(tgid, fd);
-  fdtable[fd].used = 0;
-  vfs_close(&fdtable[fd].f);
+  vfs_close(&e->f);
+}
+
+int64_t sys_closefd(int fd) {
+  if (fd < 3)
+    return 0;
+  if (fd >= MAXFD)
+    return -EBADF;
+  int tgid = fd_tgid();
+  uint64_t flags;
+  struct fdent e;
+  spin_lock_irqsave(fd_lock_of(tgid), &flags);
+  if (!fdtables[tgid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+    return -EBADF;
+  }
+  e = fdtables[tgid][fd];
+  memset(&fdtables[tgid][fd], 0, sizeof(struct fdent));
+  spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+  fd_close_entry(tgid, fd, &e);
   return 0;
 }
+
+void close_cloexec_fds(int pid) {
+  if (pid < 0 || pid >= MAX_PROCS)
+    return;
+  for (;;) {
+    int fd = -1;
+    uint64_t flags;
+    struct fdent e;
+    spin_lock_irqsave(fd_lock_of(pid), &flags);
+    for (int i = 3; i < MAXFD; i++) {
+      if (fdtables[pid][i].used && (fdtables[pid][i].flags & O_CLOEXEC)) {
+        fd = i;
+        e = fdtables[pid][i];
+        memset(&fdtables[pid][i], 0, sizeof(struct fdent));
+        break;
+      }
+    }
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    if (fd < 0)
+      return;
+    fd_close_entry(pid, fd, &e);
+  }
+}
 static int64_t sys_lseekfd(int fd, long o, int w) {
-  if (fd < 3 || !fdtable[fd].used)
+  if (fd < 3 || fd >= MAXFD)
     return -EBADF;
-  struct fs_file *f = &fdtable[fd].f;
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -EBADF;
+  }
+  struct fs_file *f = &fdtables[pid][fd].f;
   if (w == 0)
     f->pos = o;
   else if (w == 1)
     f->pos += o;
   else
     f->pos = f->size + o;
-  return f->pos;
+  int64_t ret = f->pos;
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+  return ret;
 }
 static int64_t sys_fstatfd(int fd, void *st) {
   if (!access_ok(st, 144))
@@ -807,25 +962,32 @@ static int64_t sys_fstatfd(int fd, void *st) {
     return 0;
   }
 
-  if (!fdtable[fd].used)
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -EBADF;
+  }
+  uint32_t mode = fdtables[pid][fd].f.mode;
+  uint64_t sz = fdtables[pid][fd].f.size;
+  uint64_t nl = fdtables[pid][fd].f.nlink ? fdtables[pid][fd].f.nlink : 1;
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+  if (mode == 0)
+    mode = 0100644;
 
   uint8_t k_st[144];
   memset(k_st, 0, 144);
   uint8_t *u = k_st;
 
-  uint32_t mode = fdtable[fd].f.mode;
-  if (mode == 0)
-    mode = 0100644;
-
   memcpy(u + 24, &mode, 4);
-  uint64_t sz = fdtable[fd].f.size;
   memcpy(u + 48, &sz, 8);
   uint64_t blksize = 4096;
   memcpy(u + 56, &blksize, 8);
   uint64_t blk = (sz + 511) / 512;
   memcpy(u + 64, &blk, 8);
-  uint64_t nl = fdtable[fd].f.nlink ? fdtable[fd].f.nlink : 1;
   memcpy(u + 16, &nl, 8);
 
   for (int i = 0; i < 144; i++)
@@ -849,60 +1011,83 @@ static inline void inc_priv_refs(struct fs_file *f) {
   }
 }
 
-static int64_t sys_dupfd(int oldfd) {
-  if (oldfd < 0 || oldfd >= MAXFD || !fdtable[oldfd].used)
-    return -EBADF;
-  int i = fd_alloc();
-  if (i < 0)
-    return i;
-
-  fdtable[i] = fdtable[oldfd];
-  inc_priv_refs(&fdtable[i].f);
-  if (strcmp(fdtable[i].path, "/pipe/read") == 0) {
-    struct pipe_buf *pb = fdtable[i].f.priv;
+static void fd_inc_refs(struct fdent *e) {
+  inc_priv_refs(&e->f);
+  if (strcmp(e->path, "/pipe/read") == 0) {
+    struct pipe_buf *pb = e->f.priv;
     if (pb)
       pb->read_refs++;
-  } else if (strcmp(fdtable[i].path, "/pipe/write") == 0) {
-    struct pipe_buf *pb = fdtable[i].f.priv;
+  } else if (strcmp(e->path, "/pipe/write") == 0) {
+    struct pipe_buf *pb = e->f.priv;
     if (pb)
       pb->write_refs++;
   }
+}
 
+static int64_t dup_fd_locked(int oldfd, int cloexec) {
+  if (oldfd < 0 || oldfd >= MAXFD || !fdtable[oldfd].used)
+    return -EBADF;
+  int i = fd_alloc_locked();
+  if (i < 0)
+    return i;
+  fdtable[i] = fdtable[oldfd];
+  fd_inc_refs(&fdtable[i]);
+  if (cloexec)
+    fdtable[i].flags |= O_CLOEXEC;
   return i;
 }
 
-static int64_t sys_fcntl(int fd, int cmd, uint64_t arg) {
-  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
-    return -EBADF;
+static int64_t sys_dupfd(int oldfd) {
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  int64_t ret = dup_fd_locked(oldfd, 0);
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+  return ret;
+}
 
+static int64_t sys_fcntl(int fd, int cmd, uint64_t arg) {
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -EBADF;
+  }
+
+  int64_t ret;
   switch (cmd) {
   case F_DUPFD:
-    return sys_dupfd(fd);
-  case F_DUPFD_CLOEXEC: {
-    int newfd = sys_dupfd(fd);
-    if (newfd >= 0) {
-      fdtable[newfd].flags |= O_CLOEXEC;
-    }
-    return newfd;
-  }
+    ret = dup_fd_locked(fd, 0);
+    break;
+  case F_DUPFD_CLOEXEC:
+    ret = dup_fd_locked(fd, 1);
+    break;
   case F_GETFD:
-    return (fdtable[fd].flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
+    ret = (fdtable[fd].flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
+    break;
   case F_SETFD:
     if (arg & FD_CLOEXEC)
       fdtable[fd].flags |= O_CLOEXEC;
     else
       fdtable[fd].flags &= ~O_CLOEXEC;
-    return 0;
+    ret = 0;
+    break;
   case F_GETFL:
-    return fdtable[fd].flags & ~(O_CLOEXEC);
+    ret = fdtable[fd].flags & ~(O_CLOEXEC);
+    break;
   case F_SETFL: {
     uint64_t allowed = O_NONBLOCK | O_APPEND;
     fdtable[fd].flags = (fdtable[fd].flags & ~allowed) | (arg & allowed);
-    return 0;
+    ret = 0;
+    break;
   }
   default:
-    return -EINVAL;
+    ret = -EINVAL;
+    break;
   }
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+  return ret;
 }
 
 static int64_t sys_mount(const char *source, const char *target,
@@ -1240,8 +1425,10 @@ int handle_file_page_fault(uint64_t addr, uint64_t err_code) {
   uint64_t file_offset = v.file_offset + offset_in_vma;
 
   int fd = v.fd;
-  if (fd >= 0 && fd < MAXFD && fdtable[fd].used) {
-    struct fs_file *f = &fdtable[fd].f;
+  uint64_t fdflags;
+  spin_lock_irqsave(fd_lock_of(pid), &fdflags);
+  if (fd >= 0 && fd < MAXFD && fdtables[pid][fd].used) {
+    struct fs_file *f = &fdtables[pid][fd].f;
     size_t old_pos = f->pos;
 
     f->pos = file_offset;
@@ -1255,6 +1442,7 @@ int handle_file_page_fault(uint64_t addr, uint64_t err_code) {
     }
     f->pos = old_pos;
   }
+  spin_unlock_irqrestore(fd_lock_of(pid), fdflags);
 
   uint64_t flags = 0x05;
   if (v.prot & 0x2)
@@ -1281,7 +1469,13 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
 
   len = (len + 4095) & ~4095UL;
 
-  int is_file = (fd >= 3 && fd < MAXFD && fdtable[fd].used);
+  int is_file = 0;
+  if (fd >= 3 && fd < MAXFD) {
+    uint64_t fdfl;
+    spin_lock_irqsave(fd_lock_of(pid), &fdfl);
+    is_file = fdtables[pid][fd].used;
+    spin_unlock_irqrestore(fd_lock_of(pid), fdfl);
+  }
   int fixed = (f & 0x10) && a;
   uint64_t fl;
   uint64_t va;
@@ -1326,7 +1520,6 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
         munmap_page(current->cr3, va + u);
     }
 
-    struct fs_file *mf = &fdtable[fd].f;
     uint64_t flags = 0x07;
 
     for (size_t off = 0; off < len; off += 4096) {
@@ -1335,6 +1528,16 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
       memset((void *)pg, 0, 4096);
 
       uint64_t file_off = o + off;
+      uint64_t fdfl;
+      spin_lock_irqsave(fd_lock_of(pid), &fdfl);
+      if (!fdtables[pid][fd].used) {
+        spin_unlock_irqrestore(fd_lock_of(pid), fdfl);
+        pmm_free(pg);
+        for (size_t u = 0; u < off; u += 4096)
+          munmap_page(current->cr3, va + u);
+        return -EBADF;
+      }
+      struct fs_file *mf = &fdtables[pid][fd].f;
       if (file_off < mf->size) {
         size_t old_pos = mf->pos;
         mf->pos = file_off;
@@ -1345,6 +1548,7 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
           vfs_read(mf, (void *)pg, to_read);
         mf->pos = old_pos;
       }
+      spin_unlock_irqrestore(fd_lock_of(pid), fdfl);
 
       if (vm_map_chk((uint64_t *)current->cr3, va + off, pg, flags) < 0) {
         pmm_free(pg);
@@ -1396,27 +1600,33 @@ static int64_t sys_pipe(int pipefd[2]) {
   pb->write_closed = 0;
   pb->read_refs = 1;
   pb->write_refs = 1;
-  int rfd = fd_alloc();
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  int rfd = fd_alloc_locked();
   if (rfd < 0) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
     kfree(pb);
     return -EMFILE;
   }
-  int wfd = fd_alloc();
+  int wfd = fd_alloc_locked();
   if (wfd < 0) {
-    fdtable[rfd].used = 0;
+    memset(&fdtables[pid][rfd], 0, sizeof(struct fdent));
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
     kfree(pb);
     return -EMFILE;
   }
-  memset(&fdtable[rfd], 0, sizeof(struct fdent));
-  fdtable[rfd].used = 1;
-  fdtable[rfd].f.priv = pb;
-  fdtable[rfd].f.mode = 0020666;
-  copy_str(fdtable[rfd].path, "/pipe/read", 128);
-  memset(&fdtable[wfd], 0, sizeof(struct fdent));
-  fdtable[wfd].used = 1;
-  fdtable[wfd].f.priv = pb;
-  fdtable[wfd].f.mode = 0020666;
-  copy_str(fdtable[wfd].path, "/pipe/write", 128);
+  memset(&fdtables[pid][rfd], 0, sizeof(struct fdent));
+  fdtables[pid][rfd].used = 1;
+  fdtables[pid][rfd].f.priv = pb;
+  fdtables[pid][rfd].f.mode = 0020666;
+  copy_str(fdtables[pid][rfd].path, "/pipe/read", 128);
+  memset(&fdtables[pid][wfd], 0, sizeof(struct fdent));
+  fdtables[pid][wfd].used = 1;
+  fdtables[pid][wfd].f.priv = pb;
+  fdtables[pid][wfd].f.mode = 0020666;
+  copy_str(fdtables[pid][wfd].path, "/pipe/write", 128);
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
   pipefd[0] = rfd;
   pipefd[1] = wfd;
   return 0;
@@ -1619,22 +1829,37 @@ struct linux_dirent64 {
   char d_name[];
 };
 static int64_t sys_getdents64(int fd, void *d, size_t count) {
-  if (fd < 3 || !fdtable[fd].used)
+  if (fd < 3 || fd >= MAXFD)
     return -EBADF;
   if (!access_ok(d, count))
     return -EFAULT;
   size_t out = 0;
   struct fs_dirent de;
+  int pid = fd_tgid();
   while (out + 32 < count) {
-    if (vfs_readdir(fdtable[fd].path, fdtable[fd].dir_idx, &de))
+    char path[128];
+    int idx;
+    uint64_t flags;
+    spin_lock_irqsave(fd_lock_of(pid), &flags);
+    if (!fdtables[pid][fd].used) {
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      return out ? (int64_t)out : -EBADF;
+    }
+    copy_str(path, fdtables[pid][fd].path, 128);
+    idx = fdtables[pid][fd].dir_idx;
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    if (vfs_readdir(path, idx, &de))
       break;
-    fdtable[fd].dir_idx++;
+    spin_lock_irqsave(fd_lock_of(pid), &flags);
+    if (fdtables[pid][fd].used)
+      fdtables[pid][fd].dir_idx = idx + 1;
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
     size_t nl = strlen(de.name) + 1;
     size_t rec = (24 + nl + 7) & ~7UL;
     if (out + rec > count)
       break;
     struct linux_dirent64 *e = (struct linux_dirent64 *)((uint8_t *)d + out);
-    e->d_ino = fdtable[fd].dir_idx;
+    e->d_ino = idx + 1;
     e->d_off = out + rec;
     e->d_reclen = rec;
     uint8_t d_type = 8;
@@ -1647,33 +1872,83 @@ static int64_t sys_getdents64(int fd, void *d, size_t count) {
   return out;
 }
 static int64_t sys_pread(int fd, void *b, size_t n, int64_t o) {
-  if (fd < 3 || !fdtable[fd].used)
-    return -EBADF;
-  struct fs_file *f = &fdtable[fd].f;
-  size_t old = f->pos;
-  f->pos = o;
-  int64_t r = vfs_read(f, b, n);
-  f->pos = old;
-  return r;
-}
-static int64_t sys_pwrite(int fd, void *b, size_t n, int64_t o) {
-  if (fd < 3 || !fdtable[fd].used)
+  if (fd < 3 || fd >= MAXFD)
     return -EBADF;
   if (!access_ok(b, n))
     return -EFAULT;
-  struct fs_file *f = &fdtable[fd].f;
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -EBADF;
+  }
+  size_t chunk = n > 65536 ? 65536 : n;
+  void *tmp = kmalloc(chunk ? chunk : 1);
+  if (!tmp) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -ENOMEM;
+  }
+  struct fs_file *f = &fdtables[pid][fd].f;
   size_t old = f->pos;
   f->pos = o;
-  int64_t r = vfs_write(f, b, n);
+  int64_t r = vfs_read(f, tmp, chunk);
   f->pos = old;
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+  if (r > 0)
+    memcpy(b, tmp, (size_t)r);
+  kfree(tmp);
+  return r;
+}
+static int64_t sys_pwrite(int fd, void *b, size_t n, int64_t o) {
+  if (fd < 3 || fd >= MAXFD)
+    return -EBADF;
+  if (!access_ok(b, n))
+    return -EFAULT;
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -EBADF;
+  }
+  size_t chunk = n > 65536 ? 65536 : n;
+  void *tmp = kmalloc(chunk ? chunk : 1);
+  if (!tmp) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -ENOMEM;
+  }
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+  memcpy(tmp, b, chunk);
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    kfree(tmp);
+    return -EBADF;
+  }
+  struct fs_file *f = &fdtables[pid][fd].f;
+  size_t old = f->pos;
+  f->pos = o;
+  int64_t r = vfs_write(f, tmp, chunk);
+  f->pos = old;
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+  kfree(tmp);
   return r;
 }
 
 static int64_t sys_ftruncate(int fd, uint64_t length) {
-    if (fd < 3 || fd >= MAXFD || !fdtable[fd].used)
+    if (fd < 3 || fd >= MAXFD)
         return -EBADF;
-    struct fs_file *f = &fdtable[fd].f;
-    return vfs_truncate(f, length);
+    int pid = fd_tgid();
+    uint64_t flags;
+    spin_lock_irqsave(fd_lock_of(pid), &flags);
+    if (!fdtables[pid][fd].used) {
+        spin_unlock_irqrestore(fd_lock_of(pid), flags);
+        return -EBADF;
+    }
+    int64_t ret = vfs_truncate(&fdtables[pid][fd].f, length);
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return ret;
 }
 static int64_t sys_truncate(const char *path, uint64_t length) {
     char abs_path[256];
@@ -1763,8 +2038,7 @@ static void fork_trampoline(void *arg) {
   kfree(arg);
   current->cr3 = ctx.cr3;
   current->fsbase = ctx.fsbase;
-  __atomic_store_n(&this_cpu()->active_cr3, ctx.cr3 & ~0xFFFULL,
-                   __ATOMIC_RELEASE);
+  percpu_set_active_cr3(ctx.cr3 & ~0xFFFULL);
   __asm__ volatile("mov %0, %%cr3" ::"r"(ctx.cr3) : "memory");
   __asm__ volatile("wrmsr" ::"c"(0xC0000100),
                    "a"((uint32_t)(ctx.fsbase & 0xFFFFFFFF)),
@@ -1823,8 +2097,8 @@ static int64_t do_clone(struct pt_regs *r, uint64_t flags, uint64_t stack, uint6
   ctx->ctid = ctid;
   ctx->set_tid = (flags & CLONE_CHILD_SETTID) ? 1 : 0;
   ctx->clear_tid = (flags & CLONE_CHILD_CLEARTID) ? 1 : 0;
-  int rc = thread ? thread_create(fork_trampoline, ctx, "thread")
-                  : kthread_create(fork_trampoline, ctx, "fork");
+  int rc = thread ? thread_create_paused(fork_trampoline, ctx, "thread")
+                  : kthread_create_paused(fork_trampoline, ctx, "fork");
   if (rc < 0) {
     if (!thread)
       vm_free_as((uint64_t *)ctx->cr3);
@@ -1837,27 +2111,22 @@ static int64_t do_clone(struct pt_regs *r, uint64_t flags, uint64_t stack, uint6
     uint32_t tid = (uint32_t)rc;
     proc_user_write(ptid, &tid, 4);
   }
-  if (thread)
+  if (thread) {
+    task_start(rc);
     return rc;
+  }
   proc_inherit_signals(rc);
 
   int parent_pid = current->tgid;
   if (parent_pid >= 0 && parent_pid < MAX_PROCS && rc >= 0 && rc < MAX_PROCS) {
+    uint64_t fdflags;
+    spin_lock_irqsave(fd_lock_of(parent_pid), &fdflags);
     memcpy(fdtables[rc], fdtables[parent_pid], sizeof(fdtables[0]));
     for (int i = 0; i < MAXFD; i++) {
-      if (fdtables[rc][i].used) {
-        inc_priv_refs(&fdtables[rc][i].f);
-        if (strcmp(fdtables[rc][i].path, "/pipe/read") == 0) {
-          struct pipe_buf *pb = fdtables[rc][i].f.priv;
-          if (pb)
-            pb->read_refs++;
-        } else if (strcmp(fdtables[rc][i].path, "/pipe/write") == 0) {
-          struct pipe_buf *pb = fdtables[rc][i].f.priv;
-          if (pb)
-            pb->write_refs++;
-        }
-      }
+      if (fdtables[rc][i].used)
+        fd_inc_refs(&fdtables[rc][i]);
     }
+    spin_unlock_irqrestore(fd_lock_of(parent_pid), fdflags);
     memcpy(cwd_table[rc], cwd_table[parent_pid], 256);
     {
       int la = parent_pid, lb = rc;
@@ -1879,6 +2148,7 @@ static int64_t do_clone(struct pt_regs *r, uint64_t flags, uint64_t stack, uint6
     }
   }
 
+  task_start(rc);
   return rc;
 }
 
@@ -1891,28 +2161,34 @@ static int64_t sys_clone(struct pt_regs *r) {
 }
 
 static int64_t sys_dup2(int oldfd, int newfd) {
-  if (oldfd < 0 || oldfd >= MAXFD || !fdtable[oldfd].used)
+  if (oldfd < 0 || oldfd >= MAXFD)
     return -EBADF;
   if (newfd < 0 || newfd >= MAXFD)
     return -EBADF;
-  if (oldfd == newfd)
+  int pid = fd_tgid();
+  uint64_t flags;
+  struct fdent repl;
+  int had_repl = 0;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][oldfd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -EBADF;
+  }
+  if (oldfd == newfd) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
     return newfd;
-
-  if (fdtable[newfd].used) {
-    sys_closefd(newfd);
   }
-  fdtable[newfd] = fdtable[oldfd];
-  inc_priv_refs(&fdtable[newfd].f);
 
-  if (strcmp(fdtable[newfd].path, "/pipe/read") == 0) {
-    struct pipe_buf *pb = fdtable[newfd].f.priv;
-    if (pb)
-      pb->read_refs++;
-  } else if (strcmp(fdtable[newfd].path, "/pipe/write") == 0) {
-    struct pipe_buf *pb = fdtable[newfd].f.priv;
-    if (pb)
-      pb->write_refs++;
+  if (fdtables[pid][newfd].used) {
+    repl = fdtables[pid][newfd];
+    had_repl = 1;
   }
+  fdtables[pid][newfd] = fdtables[pid][oldfd];
+  fd_inc_refs(&fdtables[pid][newfd]);
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+
+  if (had_repl)
+    fd_close_entry(pid, newfd, &repl);
   return newfd;
 }
 
@@ -2013,11 +2289,19 @@ static int64_t sys_getcwd(char *buf, size_t size) {
 #define FIONREAD     0x541B
 
 static int64_t sys_ioctl(int fd, unsigned long req, void *arg) {
-  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -EBADF;
+  }
+  struct tty *tty = (struct tty *)fdtables[pid][fd].f.tty;
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
 
-  if (fdtable[fd].f.tty) {
-    struct tty *tty = (struct tty *)fdtable[fd].f.tty;
+  if (tty) {
     
     switch (req) {
       case TCGETS:
@@ -2101,55 +2385,56 @@ static int64_t sys_rt_sigaction(int sig, const void *act, void *oact, size_t sz)
   if (sz != 8) return -EINVAL;
   if (sig < 1 || sig >= 64) return -EINVAL;
   if (act && (sig == SIGKILL || sig == SIGSTOP)) return -EINVAL;
-  struct ksigaction *sa = sigact_slot(sig);
-
-  if (oact) {
-    if (!access_ok(oact, sizeof(struct ksigaction))) return -EFAULT;
-    struct ksigaction o = *sa;
-    o.mask >>= 1;
-    memcpy(oact, &o, sizeof(struct ksigaction));
-  }
-
+  struct ksigaction n, o;
+  int have_new = 0;
+  if (oact && !access_ok(oact, sizeof(struct ksigaction))) return -EFAULT;
   if (act) {
     if (!access_ok(act, sizeof(struct ksigaction))) return -EFAULT;
-    struct ksigaction n;
     memcpy(&n, act, sizeof n);
     n.mask <<= 1;
     n.mask &= ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
-    *sa = n;
-    if (n.handler == SIG_IGN || (n.handler == SIG_DFL && (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH))) {
-      __atomic_fetch_and(&current->sig_pending, ~(1ULL << sig), __ATOMIC_ACQ_REL);
-    }
+    have_new = 1;
   }
-
+  proc_sigaction(sig, have_new ? &n : 0, oact ? &o : 0);
+  if (oact) {
+    o.mask >>= 1;
+    memcpy(oact, &o, sizeof(struct ksigaction));
+  }
+  if (have_new &&
+      (n.handler == SIG_IGN ||
+       (n.handler == SIG_DFL &&
+        (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH)))) {
+    __atomic_fetch_and(&current->sig_pending, ~(1ULL << sig),
+                       __ATOMIC_ACQ_REL);
+  }
   return 0;
 }
 static int64_t sys_rt_sigprocmask(int how, const void *set, void *oldset, size_t sz) {
   (void)sz;
   if (!current) return -ESRCH;
 
+  uint64_t cur_mask = __atomic_load_n(&current->sig_mask, __ATOMIC_ACQUIRE);
   if (oldset && access_ok(oldset, sizeof(uint64_t))) {
-    *(uint64_t *)oldset = current->sig_mask >> 1;
+    *(uint64_t *)oldset = cur_mask >> 1;
   }
 
   if (set && access_ok(set, sizeof(uint64_t))) {
-    uint64_t new_mask = *(uint64_t *)set << 1;
+    uint64_t unmaskable = (1ULL << SIGKILL) | (1ULL << SIGSTOP);
+    uint64_t new_mask = (*(uint64_t *)set << 1) & ~unmaskable;
 
     switch (how) {
       case 0:
-        current->sig_mask |= new_mask;
+        __atomic_fetch_or(&current->sig_mask, new_mask, __ATOMIC_ACQ_REL);
         break;
       case 1:
-        current->sig_mask &= ~new_mask;
+        __atomic_fetch_and(&current->sig_mask, ~new_mask, __ATOMIC_ACQ_REL);
         break;
       case 2:
-        current->sig_mask = new_mask;
+        __atomic_store_n(&current->sig_mask, new_mask, __ATOMIC_RELEASE);
         break;
       default:
         return -EINVAL;
     }
-
-    current->sig_mask &= ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
   }
 
   return 0;
@@ -2385,24 +2670,37 @@ static int fd_net_port(const char *path, const char *prefix) {
 }
 
 static int fd_readable(int fd) {
-  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+  if (fd < 0 || fd >= MAXFD)
     return 0;
+  int pid = fd_tgid();
+  uint64_t flags;
+  char path[128];
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return 0;
+  }
 #ifdef CONFIG_TTY
-  if (fdtable[fd].f.tty)
-    return ((struct tty *)fdtable[fd].f.tty)->read_count > 0;
+  void *tty = fdtables[pid][fd].f.tty;
 #endif
-  if (strcmp(fdtable[fd].path, "/pipe/read") == 0) {
-    struct pipe_buf *pb = fdtable[fd].f.priv;
+  struct pipe_buf *pb = fdtables[pid][fd].f.priv;
+  copy_str(path, fdtables[pid][fd].path, 128);
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+#ifdef CONFIG_TTY
+  if (tty)
+    return ((struct tty *)tty)->read_count > 0;
+#endif
+  if (strcmp(path, "/pipe/read") == 0) {
     if (!pb)
       return 1;
     return pb->count > 0 || pb->write_closed;
   }
-  if (strcmp(fdtable[fd].path, "/pipe/write") == 0)
+  if (strcmp(path, "/pipe/write") == 0)
     return 0;
 #ifdef CONFIG_NET
-  if (strncmp(fdtable[fd].path, "/net/udp/", 9) == 0)
-    return net_udp_pending((uint16_t)fd_net_port(fdtable[fd].path, "/net/udp/"));
-  if (strncmp(fdtable[fd].path, "/net/tcp/", 9) == 0) {
+  if (strncmp(path, "/net/udp/", 9) == 0)
+    return net_udp_pending((uint16_t)fd_net_port(path, "/net/udp/"));
+  if (strncmp(path, "/net/tcp/", 9) == 0) {
     int pcb = tcp_get_pcb(fd);
     if (pcb < 0)
       return 0;
@@ -2413,24 +2711,37 @@ static int fd_readable(int fd) {
 }
 
 static int fd_writable(int fd) {
-  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+  if (fd < 0 || fd >= MAXFD)
     return 0;
+  int pid = fd_tgid();
+  uint64_t flags;
+  char path[128];
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return 0;
+  }
 #ifdef CONFIG_TTY
-  if (fdtable[fd].f.tty)
+  void *tty = fdtables[pid][fd].f.tty;
+#endif
+  struct pipe_buf *pb = fdtables[pid][fd].f.priv;
+  copy_str(path, fdtables[pid][fd].path, 128);
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+#ifdef CONFIG_TTY
+  if (tty)
     return 1;
 #endif
-  if (strcmp(fdtable[fd].path, "/pipe/read") == 0)
+  if (strcmp(path, "/pipe/read") == 0)
     return 0;
-  if (strcmp(fdtable[fd].path, "/pipe/write") == 0) {
-    struct pipe_buf *pb = fdtable[fd].f.priv;
+  if (strcmp(path, "/pipe/write") == 0) {
     if (!pb)
       return 0;
     return pb->count < 4096;
   }
 #ifdef CONFIG_NET
-  if (strncmp(fdtable[fd].path, "/net/udp/", 9) == 0)
+  if (strncmp(path, "/net/udp/", 9) == 0)
     return 1;
-  if (strncmp(fdtable[fd].path, "/net/tcp/", 9) == 0) {
+  if (strncmp(path, "/net/tcp/", 9) == 0) {
     int pcb = tcp_get_pcb(fd);
     if (pcb < 0)
       return 0;
@@ -2441,7 +2752,14 @@ static int fd_writable(int fd) {
 }
 
 static short fd_poll_events(int fd, short events) {
-  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+  if (fd < 0 || fd >= MAXFD)
+    return POLLNVAL;
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  int used = fdtables[pid][fd].used;
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+  if (!used)
     return POLLNVAL;
   short r = 0;
   if ((events & (POLLIN | POLLHUP)) && fd_readable(fd))
@@ -2472,7 +2790,8 @@ static int64_t poll_common(struct pollfd *fds, unsigned int nfds,
     }
     if (ready || !has_deadline)
       return ready;
-    if (current && current->sig_pending)
+    if (current &&
+        __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE))
       return -EINTR;
     if (now_ns() - start >= (uint64_t)timeout_ns)
       return 0;
@@ -2571,16 +2890,21 @@ static int64_t sys_epoll_create(int flags) {
   }
   if (!ep)
     return -EMFILE;
-  int fd = fd_alloc();
-  if (fd < 0)
+  uint64_t irqfl;
+  spin_lock_irqsave(fd_lock_of(tgid), &irqfl);
+  int fd = fd_alloc_locked();
+  if (fd < 0) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), irqfl);
     return fd;
+  }
   memset(ep, 0, sizeof(*ep));
-  memset(&fdtable[fd], 0, sizeof(struct fdent));
-  fdtable[fd].used = 1;
-  copy_str(fdtable[fd].path, "/epoll", 128);
+  memset(&fdtables[tgid][fd], 0, sizeof(struct fdent));
+  fdtables[tgid][fd].used = 1;
+  copy_str(fdtables[tgid][fd].path, "/epoll", 128);
   ep->used = 1;
   ep->tgid = tgid;
   ep->fd = fd;
+  spin_unlock_irqrestore(fd_lock_of(tgid), irqfl);
   return fd;
 }
 
@@ -2590,7 +2914,13 @@ static int64_t sys_epoll_ctl(int epfd, int op, int fd,
   struct epoll_inst *ep = epoll_find(tgid, epfd);
   if (!ep)
     return -EBADF;
-  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used)
+  if (fd < 0 || fd >= MAXFD)
+    return -EBADF;
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(tgid), &flags);
+  int fd_used = fdtables[tgid][fd].used;
+  spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+  if (!fd_used)
     return -EBADF;
   if (fd == epfd)
     return -EINVAL;
@@ -2668,7 +2998,8 @@ static int64_t epoll_wait_common(int epfd, struct epoll_event *events,
     }
     if (ready || !has_deadline)
       return ready;
-    if (current && current->sig_pending)
+    if (current &&
+        __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE))
       return -EINTR;
     if (now_ns() - start >= (uint64_t)timeout_ns)
       return 0;
@@ -2737,7 +3068,8 @@ static int64_t select_common(int nfds, struct kfdset *r, struct kfdset *w,
       memset(e->bits, 0, sizeof(e->bits));
     if (ready || !has_deadline)
       return ready;
-    if (current && current->sig_pending)
+    if (current &&
+        __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE))
       return -EINTR;
     if (now_ns() - start >= (uint64_t)timeout_ns)
       return 0;
@@ -2848,7 +3180,8 @@ int64_t syscall_dispatch(struct pt_regs *r) {
   if (!user_ctx_valid(r))
     kill_current(SIGSEGV);
   int64_t ret = syscall_dispatch_inner(r);
-  if (current && current->sig_pending) {
+  if (current &&
+      __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE)) {
     r->rax = (uint64_t)ret;
     proc_deliver_regs(r);
   }
@@ -3215,6 +3548,7 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
 
 void syscall_init(void) {
   mmap_locks_init();
+  fd_locks_init();
   wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SCE);
   wrmsr(MSR_STAR, ((uint64_t)0x08 << 32) | ((uint64_t)0x18 << 48));
   wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);

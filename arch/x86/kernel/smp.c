@@ -48,7 +48,7 @@ void smp_send_ipi(uint32_t cpu, uint8_t vector) {
         return;
     if (!smp_cpu_online(cpu))
         return;
-    if (cpu == this_cpu()->cpu_id)
+    if (cpu == percpu_cpu_id())
         return;
     lapic_send_ipi(acpi.cpu_apic_ids[cpu], vector);
 }
@@ -113,7 +113,7 @@ static volatile int smp_test_stop;
 static void smp_test_thread(void *arg) {
     (void)arg;
     while (!__atomic_load_n(&smp_test_stop, __ATOMIC_ACQUIRE)) {
-        uint32_t cpu = this_cpu()->cpu_id;
+        uint32_t cpu = percpu_cpu_id();
         if (cpu)
             __atomic_fetch_or(&smp_test_mask, 1ULL << cpu, __ATOMIC_ACQ_REL);
         yield();

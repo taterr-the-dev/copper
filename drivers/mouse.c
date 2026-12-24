@@ -70,7 +70,8 @@ int mouse_read(char *buf, int len) {
             schedule();
             mouse_waiter = NULL;
             arch_sti();
-            if (current && current->sig_pending) {
+            if (current &&
+                __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE)) {
                 return rd > 0 ? rd : -EINTR;
             }
             continue;

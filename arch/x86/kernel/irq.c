@@ -68,10 +68,10 @@ static void deliver_user_exception(struct int_frame *f) {
   }
   uint64_t bit = 1ULL << sig;
   uint64_t old_rip = f->rip;
-  current->sig_pending |= bit;
+  __atomic_fetch_or(&current->sig_pending, bit, __ATOMIC_ACQ_REL);
   deliver_signals(f);
   if (f->rip == old_rip) {
-    current->sig_pending &= ~bit;
+    __atomic_fetch_and(&current->sig_pending, ~bit, __ATOMIC_ACQ_REL);
     kill_current(sig);
   }
 }

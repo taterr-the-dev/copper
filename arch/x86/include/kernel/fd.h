@@ -20,5 +20,7 @@ struct fdent {
 extern struct fdent fdtables[MAX_PROCS][MAXFD];
 extern int64_t sys_closefd(int fd);
 extern void close_cloexec_fds(int pid);
+spinlock_t *fd_lock_of(int pid);
+void fd_locks_init(void);
 
 #endif

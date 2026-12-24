@@ -41,6 +41,7 @@ static uint8_t group_nthreads[MAX_PROCS];
 static uint8_t group_exiting[MAX_PROCS];
 static struct ksigaction *sigtab[MAX_PROCS];
 static struct ksigaction sig_dummy[64];
+DEFINE_SPINLOCK(sigtab_lock);
 #define USER_LIM 0x0000800000000000ULL
 static uint32_t pid_hint = 0;
 extern void cleanup_process_fds(int pid);
@@ -68,17 +69,79 @@ static void release_mm(void) {
   if (!cr3 || cr3 == boot_cr3)
     return;
   current->cr3 = 0;
-  __atomic_store_n(&this_cpu()->active_cr3, boot_cr3 & ~0xFFFULL,
-                   __ATOMIC_RELEASE);
+  percpu_set_active_cr3(boot_cr3 & ~0xFFFULL);
   __asm__ volatile("mov %0,%%cr3" ::"r"(boot_cr3) : "memory");
   vm_free_as((uint64_t *)cr3);
 }
 
 static void free_sigtab(int pid) {
-  if (pid > 0 && pid < MAX_PROCS && sigtab[pid]) {
-    kfree(sigtab[pid]);
-    sigtab[pid] = 0;
+  if (pid <= 0 || pid >= MAX_PROCS)
+    return;
+  struct ksigaction *tab = 0;
+  uint64_t flags;
+  spin_lock_irqsave(&sigtab_lock, &flags);
+  tab = sigtab[pid];
+  sigtab[pid] = 0;
+  spin_unlock_irqrestore(&sigtab_lock, flags);
+  if (tab)
+    kfree(tab);
+}
+
+static struct ksigaction *sigtab_locked(int tgid) {
+  if (tgid <= 0 || tgid >= MAX_PROCS)
+    return 0;
+  return sigtab[tgid];
+}
+
+static void sigact_get(int tgid, int sig, struct ksigaction *out) {
+  if (sig < 0 || sig >= 64) {
+    memset(out, 0, sizeof *out);
+    return;
   }
+  uint64_t flags;
+  spin_lock_irqsave(&sigtab_lock, &flags);
+  struct ksigaction *tab = sigtab_locked(tgid);
+  *out = tab ? tab[sig] : sig_dummy[sig];
+  spin_unlock_irqrestore(&sigtab_lock, flags);
+}
+
+static uint64_t sigact_handler(int tgid, int sig) {
+  if (sig < 0 || sig >= 64)
+    return SIG_DFL;
+  uint64_t flags;
+  spin_lock_irqsave(&sigtab_lock, &flags);
+  struct ksigaction *tab = sigtab_locked(tgid);
+  uint64_t h = tab ? tab[sig].handler : sig_dummy[sig].handler;
+  spin_unlock_irqrestore(&sigtab_lock, flags);
+  return h;
+}
+
+static void sigact_reset_once(int tgid, int sig) {
+  if (sig <= 0 || sig >= 64)
+    return;
+  uint64_t flags;
+  spin_lock_irqsave(&sigtab_lock, &flags);
+  struct ksigaction *tab = sigtab_locked(tgid);
+  if (tab) {
+    tab[sig].handler = SIG_DFL;
+    tab[sig].flags &= ~SA_SIGINFO;
+  }
+  spin_unlock_irqrestore(&sigtab_lock, flags);
+}
+
+void proc_sigaction(int sig, const struct ksigaction *newa,
+                    struct ksigaction *olda) {
+  if (sig < 0 || sig >= 64)
+    return;
+  int tgid = current ? (int)current->tgid : 0;
+  uint64_t flags;
+  spin_lock_irqsave(&sigtab_lock, &flags);
+  struct ksigaction *tab = sigtab_locked(tgid);
+  if (olda)
+    *olda = tab ? tab[sig] : sig_dummy[sig];
+  if (newa && tab)
+    tab[sig] = *newa;
+  spin_unlock_irqrestore(&sigtab_lock, flags);
 }
 
 static void reap_orphans_locked(void) {
@@ -166,12 +229,7 @@ static struct task *group_leader_locked(struct task *t) {
   return t;
 }
 
-static struct ksigaction *sigact_of(struct task *t, int sig) {
-  struct ksigaction *tab = sigtab[t->tgid];
-  return tab ? &tab[sig] : &sig_dummy[sig];
-}
-
-static int create_task(void (*fn)(void *), void *arg, const char *name, int same_group) {
+static int create_task(void (*fn)(void *), void *arg, const char *name, int same_group, int paused) {
   struct task *t = kmalloc(sizeof *t);
   if (!t)
     return -1;
@@ -222,7 +280,7 @@ static int create_task(void (*fn)(void *), void *arg, const char *name, int same
   }
   memcpy(fpu_area(t), fpu_tmpl(), 512);
   t->exit_code = 0;
-  t->state = 2;
+  t->state = paused ? 0 : T_READY;
   t->fn = fn;
   t->arg = arg;
   memcpy(t->name, name, 15);
@@ -242,28 +300,57 @@ static int create_task(void (*fn)(void *), void *arg, const char *name, int same
   if (same_group) {
     t->tgid = current->tgid;
     t->parent = 0;
-    t->sig_mask = current->sig_mask;
+    __atomic_store_n(&t->sig_mask,
+                     __atomic_load_n(&current->sig_mask, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
     group_nthreads[t->tgid]++;
   } else {
     t->tgid = pid;
     t->parent = current ? group_leader_locked(current) : 0;
     group_nthreads[pid] = 1;
     group_exiting[pid] = 0;
+    uint64_t sflags;
+    spin_lock_irqsave(&sigtab_lock, &sflags);
     sigtab[pid] = tab;
+    spin_unlock_irqrestore(&sigtab_lock, sflags);
   }
   t->next = current->next;
   current->next = t;
   spin_unlock_irqrestore(&sched_lock, flags);
-  sched_kick_idle();
+  if (!paused)
+    sched_kick_idle();
   return pid;
 }
 
 int kthread_create(void (*fn)(void *), void *arg, const char *name) {
-  return create_task(fn, arg, name, 0);
+  return create_task(fn, arg, name, 0, 0);
+}
+
+int kthread_create_paused(void (*fn)(void *), void *arg, const char *name) {
+  return create_task(fn, arg, name, 0, 1);
 }
 
 int thread_create(void (*fn)(void *), void *arg, const char *name) {
-  return create_task(fn, arg, name, 1);
+  return create_task(fn, arg, name, 1, 0);
+}
+
+int thread_create_paused(void (*fn)(void *), void *arg, const char *name) {
+  return create_task(fn, arg, name, 1, 1);
+}
+
+void task_start(int pid) {
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  struct task *t = current->next, *start = t;
+  do {
+    if ((int)t->pid == pid && t->state == 0) {
+      t->state = T_READY;
+      break;
+    }
+    t = t->next;
+  } while (t != start);
+  spin_unlock_irqrestore(&sched_lock, flags);
+  sched_kick_idle();
 }
 
 void task_fpu_inherit(int pid) {
@@ -314,8 +401,7 @@ void schedule(void) {
   if (best) {
 #ifdef CONFIG_VM
     uint64_t c = best->cr3 ? best->cr3 : boot_cr3;
-    __atomic_store_n(&this_cpu()->active_cr3, c & ~0xFFFULL,
-                     __ATOMIC_RELEASE);
+    percpu_set_active_cr3(c & ~0xFFFULL);
     __asm__ volatile("mov %0,%%cr3" ::"r"(c));
     __asm__ volatile("wrmsr" ::"c"(0xC0000100),
                      "a"((uint32_t)(best->fsbase & 0xFFFFFFFF)),
@@ -367,7 +453,7 @@ void kthread_exit(void) {
 #endif
 
 void sched_kick_idle(void) {
-  uint32_t me = this_cpu()->cpu_id;
+  uint32_t me = percpu_cpu_id();
   uint64_t mask = __atomic_load_n(&smp_online_mask, __ATOMIC_ACQUIRE) &
                   ~(1ULL << me);
   for (uint32_t c = 0; c < MAX_CPUS; c++) {
@@ -419,7 +505,8 @@ static void group_post_locked(struct task *any, int sig) {
     if (t->tgid == any->tgid && t->state != T_DEAD) {
       if (!alive)
         alive = t;
-      if (!pick && (sig == SIGKILL || sig == SIGSTOP || !(t->sig_mask & bit)))
+      if (!pick && (sig == SIGKILL || sig == SIGSTOP ||
+                    !(__atomic_load_n(&t->sig_mask, __ATOMIC_ACQUIRE) & bit)))
         pick = t;
     }
     t = t->next;
@@ -869,20 +956,22 @@ int proc_tgkill(int tgid, int tid, int sig) {
   return ret;
 }
 
-struct ksigaction *sigact_slot(int sig) {
-  return sigact_of(current, sig);
-}
-
 void proc_inherit_signals(int child_pid) {
   uint64_t flags;
   spin_lock_irqsave(&sched_lock, &flags);
   struct task *t = current->next, *start = t;
   do {
     if ((int)t->pid == child_pid) {
-      struct ksigaction *dst = sigtab[child_pid];
+      uint64_t sflags;
+      spin_lock_irqsave(&sigtab_lock, &sflags);
+      struct ksigaction *dst = sigtab_locked(child_pid);
+      struct ksigaction *src = sigtab_locked(current->tgid);
       if (dst)
-        memcpy(dst, sigact_of(current, 0), sizeof(struct ksigaction) * 64);
-      t->sig_mask = current->sig_mask;
+        memcpy(dst, src ? src : sig_dummy, sizeof(struct ksigaction) * 64);
+      spin_unlock_irqrestore(&sigtab_lock, sflags);
+      __atomic_store_n(&t->sig_mask,
+                       __atomic_load_n(&current->sig_mask, __ATOMIC_ACQUIRE),
+                       __ATOMIC_RELEASE);
       break;
     }
     t = t->next;
@@ -913,7 +1002,9 @@ void proc_exec_prepare(void) {
       break;
     yield();
   }
-  struct ksigaction *tab = sigtab[current->tgid];
+  uint64_t sflags;
+  spin_lock_irqsave(&sigtab_lock, &sflags);
+  struct ksigaction *tab = sigtab_locked(current->tgid);
   if (tab) {
     for (int i = 1; i < 64; i++) {
       if (tab[i].handler != SIG_DFL && tab[i].handler != SIG_IGN) {
@@ -924,6 +1015,7 @@ void proc_exec_prepare(void) {
       }
     }
   }
+  spin_unlock_irqrestore(&sigtab_lock, sflags);
   current->alt_sp = 0;
   current->alt_size = 0;
   current->alt_flags = 2;
@@ -989,7 +1081,8 @@ static int setup_frame(struct uregs *u, int sig, struct ksigaction *sa) {
   f.uc.mc.cs = 0x2b;
   f.uc.mc.ss = 0x23;
   f.uc.mc.fpstate = fp;
-  f.uc.sigmask = current->sig_mask >> 1;
+  uint64_t cur_mask = __atomic_load_n(&current->sig_mask, __ATOMIC_ACQUIRE);
+  f.uc.sigmask = cur_mask >> 1;
   f.info.si_signo = sig;
 
   uint8_t *fx = fx_scratch(current);
@@ -1007,11 +1100,13 @@ static int setup_frame(struct uregs *u, int sig, struct ksigaction *sa) {
   u->rflags &= ~(0x400ULL | 0x100ULL);
 
   uint64_t unmaskable = (1ULL << SIGKILL) | (1ULL << SIGSTOP);
-  current->sig_mask |= sa->mask;
+  cur_mask |= sa->mask;
   if (!(sa->flags & SA_NODEFER))
-    current->sig_mask |= 1ULL << sig;
-  current->sig_mask &= ~unmaskable;
+    cur_mask |= 1ULL << sig;
+  cur_mask &= ~unmaskable;
+  __atomic_store_n(&current->sig_mask, cur_mask, __ATOMIC_RELEASE);
   if (sa->flags & SA_RESETHAND) {
+    sigact_reset_once(current->tgid, sig);
     sa->handler = SIG_DFL;
     sa->flags &= ~SA_SIGINFO;
   }
@@ -1021,14 +1116,27 @@ static int setup_frame(struct uregs *u, int sig, struct ksigaction *sa) {
 static int deliver_core(struct uregs *u) {
   for (int sig = 1; sig < 64; sig++) {
     uint64_t bit = 1ULL << sig;
-    if (!(current->sig_pending & bit))
+    uint64_t pending = __atomic_load_n(&current->sig_pending,
+                                       __ATOMIC_ACQUIRE);
+    if (!(pending & bit))
       continue;
     int force = (sig == SIGKILL || sig == SIGSTOP);
-    if (!force && (current->sig_mask & bit))
+    if (!force &&
+        (__atomic_load_n(&current->sig_mask, __ATOMIC_ACQUIRE) & bit))
       continue;
-    __atomic_fetch_and(&current->sig_pending, ~bit, __ATOMIC_ACQ_REL);
-    struct ksigaction *sa = sigact_of(current, sig);
-    uint64_t handler = force ? SIG_DFL : sa->handler;
+    if (!(__atomic_fetch_and(&current->sig_pending, ~bit,
+                             __ATOMIC_ACQ_REL) & bit))
+      continue;
+    struct ksigaction act;
+    if (force) {
+      act.handler = SIG_DFL;
+      act.flags = 0;
+      act.restorer = 0;
+      act.mask = 0;
+    } else {
+      sigact_get(current->tgid, sig, &act);
+    }
+    uint64_t handler = act.handler;
     if (handler == SIG_IGN)
       continue;
     if (handler == SIG_DFL) {
@@ -1052,7 +1160,7 @@ static int deliver_core(struct uregs *u) {
         return 0;
       }
     }
-    return setup_frame(u, sig, sa);
+    return setup_frame(u, sig, &act);
   }
   return 0;
 }
@@ -1061,7 +1169,9 @@ int signal_interrupt(void) {
   if (!current)
     return 0;
   uint64_t unmaskable = (1ULL << SIGKILL) | (1ULL << SIGSTOP);
-  uint64_t pend = current->sig_pending & ~(current->sig_mask & ~unmaskable);
+  uint64_t mask = __atomic_load_n(&current->sig_mask, __ATOMIC_ACQUIRE);
+  uint64_t pend = __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE) &
+                  ~(mask & ~unmaskable);
   for (int sig = 1; sig < 64 && pend; sig++) {
     uint64_t bit = 1ULL << sig;
     if (!(pend & bit))
@@ -1069,7 +1179,7 @@ int signal_interrupt(void) {
     pend &= ~bit;
     if (sig == SIGKILL || sig == SIGSTOP)
       return 1;
-    uint64_t h = sigact_of(current, sig)->handler;
+    uint64_t h = sigact_handler(current->tgid, sig);
     if (h == SIG_IGN)
       continue;
     if (h == SIG_DFL && signal_ignored_by_default(sig))
@@ -1081,7 +1191,7 @@ int signal_interrupt(void) {
 
 void proc_deliver_regs(void *regs) {
   struct pt_regs *r = regs;
-  if (!current || !current->sig_pending)
+  if (!current || !__atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE))
     return;
   struct uregs u;
   u.rax = r->rax; u.rbx = r->rbx; u.rcx = r->rcx; u.rdx = r->rdx;
@@ -1096,7 +1206,7 @@ void proc_deliver_regs(void *regs) {
 }
 
 void deliver_signals(struct int_frame *f) {
-  if (!current || !current->sig_pending)
+  if (!current || !__atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE))
     return;
   if ((f->cs & 3) != 3)
     return;
@@ -1129,7 +1239,10 @@ int64_t proc_sigreturn(void *regs) {
   r->saved_rip = m->rip;
   r->saved_rsp = m->rsp;
   r->saved_rflags = (m->eflags & 0xCD5ULL) | 0x202ULL;
-  current->sig_mask = (f.uc.sigmask << 1) & ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
+  __atomic_store_n(&current->sig_mask,
+                   (f.uc.sigmask << 1) &
+                       ~((1ULL << SIGKILL) | (1ULL << SIGSTOP)),
+                   __ATOMIC_RELEASE);
   uint64_t fp = m->fpstate;
   if (fp >= 0x10000 && fp + 512 <= USER_LIM) {
     uint8_t *fx = fx_scratch(current);

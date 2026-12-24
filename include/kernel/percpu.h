@@ -35,18 +35,30 @@ struct percpu {
 #define percpu_read(field) \
     ({ \
         typeof(((struct percpu *)0)->field) __val; \
-        __asm__ volatile("mov %%gs:%c1, %0" : "=r"(__val) : "i"(offsetof(struct percpu, field))); \
+        __asm__ volatile("mov %%gs:%c1, %0" : "=r"(__val) : "i"(offsetof(struct percpu, field)) : "memory"); \
         __val; \
     })
 
 #define percpu_write(field, val) \
     do { \
         typeof(((struct percpu *)0)->field) __val = (val); \
-        __asm__ volatile("mov %0, %%gs:%c1" :: "r"(__val), "i"(offsetof(struct percpu, field))); \
+        __asm__ volatile("mov %0, %%gs:%c1" :: "r"(__val), "i"(offsetof(struct percpu, field)) : "memory"); \
     } while (0)
 
 static inline struct percpu *this_cpu(void) {
     return percpu_read(self);
+}
+
+static inline struct task *percpu_current(void) {
+    return percpu_read(current);
+}
+
+static inline uint32_t percpu_cpu_id(void) {
+    return percpu_read(cpu_id);
+}
+
+static inline void percpu_set_active_cr3(uint64_t v) {
+    __asm__ volatile("mov %0, %%gs:%c1" :: "r"(v), "i"(offsetof(struct percpu, active_cr3)) : "memory");
 }
 
 static inline struct task *percpu_current_ptr(struct percpu *pc) {
