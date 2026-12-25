@@ -1,6 +1,7 @@
 #include <autoconf.h>
 #include <kernel/blkdev.h>
 #include <kernel/console.h>
+#include <kernel/klog.h>
 #include <kernel/kmalloc.h>
 #include <kernel/msr.h>
 #include <kernel/proc.h>
@@ -41,8 +42,7 @@ extern volatile uint64_t timer_ticks;
 struct tty *console_tty = NULL;
 int console_tty_write(struct tty *t, const char *b, size_t l) {
   (void)t;
-  for (size_t i = 0; i < l; i++)
-    con_putc(b[i]);
+  con_write_raw(b, l);
   return l;
 }
 #endif
@@ -1228,6 +1228,8 @@ static int64_t sys_statx(int dfd, const char *path, int flags,
   if (f.mode & 0040000) sz = 4096;
   k_stx.stx_size = sz;
   k_stx.stx_blocks = (sz + 511) / 512;
+  k_stx.stx_rdev_major = f.rdev_major;
+  k_stx.stx_rdev_minor = f.rdev_minor;
 
   uint32_t mode = f.mode;
   if (mode == 0) mode = 0100644;
@@ -1783,6 +1785,53 @@ static int64_t sys_readlink(const char *p, char *b, size_t s) {
     return ret;
   return ret;
 }
+static int64_t sys_syslog(int type, char *buf, int len) {
+  switch (type) {
+  case 0:
+  case 1:
+    return 0;
+  case 2:
+    if (!buf || len < 0)
+      return -EINVAL;
+    if (!len)
+      return 0;
+    if (!access_ok(buf, (size_t)len))
+      return -EFAULT;
+    return klog_syslog_read(buf, (size_t)len);
+  case 3:
+    if (!buf || len < 0)
+      return -EINVAL;
+    if (!len)
+      return 0;
+    if (!access_ok(buf, (size_t)len))
+      return -EFAULT;
+    return klog_syslog_read_all(buf, (size_t)len, 0);
+  case 4:
+    if (!buf || len < 0)
+      return -EINVAL;
+    if (!len)
+      return 0;
+    if (!access_ok(buf, (size_t)len))
+      return -EFAULT;
+    return klog_syslog_read_all(buf, (size_t)len, 1);
+  case 5:
+    return klog_syslog_clear();
+  case 6:
+  case 7:
+    return 0;
+  case 8:
+    if (len < 1 || len > 8)
+      return -EINVAL;
+    return 0;
+  case 9:
+    return klog_syslog_unread();
+  case 10:
+    return klog_syslog_size();
+  default:
+    return -EINVAL;
+  }
+}
+
 static int64_t sys_getrandom(void *b, size_t n, unsigned f) {
   if (!access_ok(b, n))
     return -EFAULT;
@@ -3459,6 +3508,8 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_times((struct tms *)r->rdi);
   case 102:
     return sys_getuid();
+  case 103:
+    return sys_syslog((int)r->rdi, (char *)r->rsi, (int)r->rdx);
   case 104:
     return sys_getgid();
   case 105:

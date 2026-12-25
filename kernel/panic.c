@@ -3,6 +3,7 @@
 #include <kernel/interrupts.h>
 #include <kernel/io.h>
 #include <kernel/panic.h>
+#include <kernel/klog.h>
 #include <kernel/arch.h>
 
 static const char *hx = "0123456789abcdef";
@@ -51,6 +52,7 @@ static void halt_or_reboot(void) {
 void panic(const char *msg) {
 	arch_cli();
   console_bust_lock();
+  klog_bust_lock();
   con_puts("\n\n");
   con_puts("========================================\n");
   con_puts("***          KERNEL PANIC          ***\n");
@@ -62,6 +64,7 @@ void panic(const char *msg) {
 void panic_frame(struct int_frame *f) {
 	arch_cli();
   console_bust_lock();
+  klog_bust_lock();
   con_puts("\n\n");
   con_puts("========================================\n");
   con_puts("*** KERNEL PANIC: ");

@@ -3,6 +3,8 @@
 #include <kernel/fs.h>
 #include <kernel/kmalloc.h>
 #include <kernel/string.h>
+#include <kernel/klog.h>
+#include <kernel/syscall.h>
 
 struct devfs_entry {
     int refs;
@@ -23,6 +25,7 @@ static struct devfs_entry dev_entries[] = {
     {1, "stdin", 0, 1, 5, 0, ""},
     {1, "stdout", 0, 1, 5, 1, ""},
     {1, "stderr", 0, 1, 5, 2, ""},
+    {1, "kmsg", 0, 1, 1, 11, ""},
     {1, "null", 0, 1, 1, 3, ""},
     {1, "zero", 0, 1, 1, 5, ""},
     {1, "input", 1, 0, 0, 0, ""},
@@ -54,6 +57,8 @@ static int devfs_open(void *sbp, const char *path, struct fs_file *f) {
         f->mode = 0040755;
         f->uid = 0;
         f->gid = 0;
+        f->rdev_major = 0;
+        f->rdev_minor = 0;
         return 0;
     }
 
@@ -76,6 +81,8 @@ static int devfs_open(void *sbp, const char *path, struct fs_file *f) {
                     f->mode = entry->is_dir ? 0040755 : (entry->dev_type == 1 ? 0020666 : 0100666);
                     f->uid = 0;
                     f->gid = 0;
+                    f->rdev_major = entry->dev_major;
+                    f->rdev_minor = entry->dev_minor;
                     return 0;
                 }
             }
@@ -94,6 +101,8 @@ static int devfs_open(void *sbp, const char *path, struct fs_file *f) {
             f->mode = entry->is_dir ? 0040755 : (entry->dev_type == 1 ? 0020666 : 0100666);
             f->uid = 0;
             f->gid = 0;
+            f->rdev_major = entry->dev_major;
+            f->rdev_minor = entry->dev_minor;
             return 0;
         }
     }
@@ -127,6 +136,8 @@ static int64_t devfs_read(struct fs_file *f, void *buf, size_t len) {
     struct devfs_entry *entry = f->priv;
     if (!entry) return 0;
     if (entry->dev_type == 1) {
+        if (entry->dev_major == 1 && entry->dev_minor == 11)
+            return klog_read(&f->pos, (char *)buf, len, 1);
         if (entry->dev_major == 1 && entry->dev_minor == 3) return 0;
         if (entry->dev_major == 1 && entry->dev_minor == 5) {
             memset(buf, 0, len);
@@ -159,8 +170,11 @@ static int64_t devfs_write(struct fs_file *f, const void *buf, size_t len) {
 
     struct devfs_entry *entry = f->priv;
     const char *s = (const char *)buf;
+    if (entry && entry->dev_type == 1 && entry->dev_major == 1 &&
+        entry->dev_minor == 11)
+        return klog_user_write(s, len);
     if (!entry || (entry->dev_type == 1 && entry->dev_major == 5)) {
-        for (size_t i = 0; i < len; i++) con_putc(s[i]);
+        con_write_raw(s, len);
         return len;
     }
     if (entry->dev_type == 1 && entry->dev_major == 1 && entry->dev_minor == 3) return len;
@@ -168,8 +182,37 @@ static int64_t devfs_write(struct fs_file *f, const void *buf, size_t len) {
 }
 
 static int devfs_create(void *sbp, const char *path) {
-    (void)sbp; (void)path;
-    return -1;
+    (void)sbp;
+    if (!path) return -1;
+    const char *p = path;
+    if (strncmp(p, "/dev/", 5) == 0) p += 5;
+    else if (strncmp(p, "/dev", 4) == 0) p += 4;
+    else if (p[0] == '/') p += 1;
+
+    const char *slash = NULL;
+    for (const char *tmp = p; *tmp; tmp++) {
+        if (*tmp == '/') { slash = tmp; break; }
+    }
+    if (slash) {
+        if (slash - p == 5 && strncmp(p, "input", 5) == 0) {
+            const char *leaf = slash + 1;
+            for (size_t i = 0; i < NUM_STATIC_DEV; i++) {
+                if (strcmp(dev_entries[i].dir, "input") == 0 &&
+                    strcmp(dev_entries[i].name, leaf) == 0)
+                    return -EEXIST;
+            }
+        }
+        return -EPERM;
+    }
+
+    for (size_t i = 0; i < NUM_STATIC_DEV; i++) {
+        if (strcmp(dev_entries[i].name, p) == 0 &&
+            dev_entries[i].dir[0] == '\0')
+            return -EEXIST;
+    }
+    if (blkdev_by_name(p))
+        return -EEXIST;
+    return -EPERM;
 }
 
 static int devfs_readdir(void *sbp, const char *path, int idx, struct fs_dirent *out) {

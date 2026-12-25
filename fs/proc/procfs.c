@@ -6,12 +6,13 @@
 #include <kernel/syscall.h>
 #include <kernel/fd.h>
 #include <kernel/pmm.h>
+#include <kernel/klog.h>
 
 extern uint64_t timer_ticks;
 extern int proc_get_task_fd_path(int pid, int fd, char *buf, size_t sz);
 extern int proc_get_task_cwd(int pid, char *buf, size_t sz);
 
-struct pbuf { char *data; size_t size; };
+struct pbuf { char *data; size_t size; int kind; };
 
 struct proc_task_info {
     uint32_t pid;
@@ -113,8 +114,9 @@ static int task_snapshot(int pid, struct proc_task_info *out) {
     return found;
 }
 
-static const char *static_names[] = {"meminfo", "uptime", "version", "cpuinfo", "tasks", "mounts"};
-#define STATIC_COUNT 6
+static const char *static_names[] = {"meminfo", "uptime", "version", "cpuinfo", "tasks", "mounts", "kmsg"};
+#define STATIC_COUNT 7
+#define STATIC_KMSG 6
 
 static void gen_static(int idx, char *b, int *o) {
     switch (idx) {
@@ -257,6 +259,18 @@ static int proc_open(void *sb, const char *path, struct fs_file *f) {
     }
 
     if (type == 3) {
+        if (pid == STATIC_KMSG) {
+            struct pbuf *pb = kmalloc(sizeof(*pb));
+            if (!pb) return -ENOMEM;
+            pb->data = NULL;
+            pb->size = 0;
+            pb->kind = 1;
+            f->priv = pb;
+            f->size = 0;
+            f->pos = 0;
+            f->mode = 0100444;
+            return 0;
+        }
         char *b = kmalloc(1024);
         int o = 0;
         struct pbuf *pb = kmalloc(sizeof(*pb));
@@ -266,7 +280,7 @@ static int proc_open(void *sb, const char *path, struct fs_file *f) {
             return -ENOMEM;
         }
         gen_static(pid, b, &o);
-        pb->data = b; pb->size = o;
+        pb->data = b; pb->size = o; pb->kind = 0;
         f->priv = pb; f->size = o; f->pos = 0;
         f->mode = 0100444;
         return 0;
@@ -347,7 +361,7 @@ static int proc_open(void *sb, const char *path, struct fs_file *f) {
         return -ENOENT;
     }
 
-    pb->data = b; pb->size = o;
+    pb->data = b; pb->size = o; pb->kind = 0;
     f->priv = pb; f->size = o; f->pos = 0;
     f->mode = 0100444;
     return 0;
@@ -356,6 +370,8 @@ static int proc_open(void *sb, const char *path, struct fs_file *f) {
 static int64_t proc_read(struct fs_file *f, void *out, size_t len) {
     if (!f->priv) return 0;
     struct pbuf *pb = f->priv;
+    if (pb->kind == 1)
+        return klog_read(&f->pos, out, len, 0);
     uint8_t *o = out; size_t d = 0;
     while (d < len && f->pos < pb->size) o[d++] = pb->data[f->pos++];
     return d;

@@ -1,5 +1,6 @@
 #include <autoconf.h>
 #include <kernel/console.h>
+#include <kernel/klog.h>
 #include <kernel/arch.h>
 #include <kernel/fbcon.h>
 #ifdef CONFIG_SERIAL_UART
@@ -11,6 +12,8 @@
 #include <kernel/spinlock.h>
 
 DEFINE_SPINLOCK(console_lock);
+static char con_capture_buf[KLOG_MSG_MAX];
+static size_t con_capture_len;
 
 void con_init(void) {
 #ifdef CONFIG_SERIAL_UART
@@ -30,18 +33,55 @@ static void __con_putc(char c) {
 #endif
   fbcon_putc(c);
 }
+static void __con_capture(char c) {
+  if (c == '\r')
+    return;
+  if (c == '\n') {
+    if (con_capture_len) {
+      klog_ingest_line(con_capture_buf, con_capture_len);
+      con_capture_len = 0;
+    }
+    return;
+  }
+  if (con_capture_len >= KLOG_MSG_MAX - 1) {
+    klog_ingest_line(con_capture_buf, con_capture_len);
+    con_capture_len = 0;
+  }
+  con_capture_buf[con_capture_len++] = c;
+}
+
 void con_putc(char c) {
   uint64_t flags;
   spin_lock_irqsave(&console_lock, &flags);
   __con_putc(c);
+  __con_capture(c);
+  spin_unlock_irqrestore(&console_lock, flags);
+}
+
+void con_puts_raw(const char *s) {
+  uint64_t flags;
+  spin_lock_irqsave(&console_lock, &flags);
+  while (*s)
+    __con_putc(*s++);
+  spin_unlock_irqrestore(&console_lock, flags);
+}
+
+void con_write_raw(const char *s, size_t n) {
+  uint64_t flags;
+  spin_lock_irqsave(&console_lock, &flags);
+  for (size_t i = 0; i < n; i++)
+    __con_putc(s[i]);
   spin_unlock_irqrestore(&console_lock, flags);
 }
 
 void con_puts(const char *s) {
   uint64_t flags;
   spin_lock_irqsave(&console_lock, &flags);
-  while (*s)
-    __con_putc(*s++);
+  while (*s) {
+    __con_putc(*s);
+    __con_capture(*s);
+    s++;
+  }
   spin_unlock_irqrestore(&console_lock, flags);
 }
 

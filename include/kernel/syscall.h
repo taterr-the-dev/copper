@@ -41,6 +41,7 @@
 #define SYS_UNLINK 87
 #define SYS_GETTIMEOFDAY 96
 #define SYS_GETUID 102
+#define SYS_SYSLOG 103
 #define SYS_GETGID 104
 #define SYS_GETEUID 107
 #define SYS_GETEGID 108

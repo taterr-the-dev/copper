@@ -1,6 +1,7 @@
 #include <autoconf.h>
 #include <kernel/blkdev.h>
 #include <kernel/console.h>
+#include <kernel/klog.h>
 #include <kernel/gdt.h>
 #include <kernel/idt.h>
 #include <kernel/panic.h>
@@ -67,14 +68,17 @@ uint64_t g_fb_size = 0;
 
 void kernel_main(uint32_t magic, uint32_t mboot_ptr) {
   con_init();
+  klog_init();
+  klog("Copper kernel log ring initialized");
+  kprint("Copper kernel print path online");
   con_puts("\n=====================================\n");
   con_puts("  Copper Kernel v0.2-rc3\n");
   con_puts("=====================================\n");
 
   if (magic == 0x2BADB002)
-    con_puts("[OK] Booted via Multiboot.\n");
+    ksuccess("Booted via Multiboot.");
   else
-    con_puts("[!!] Invalid Multiboot magic!\n");
+    kerror("Invalid Multiboot magic!");
   extern void percpu_init_bsp(void);
   percpu_init_bsp();
   gdt_init();
@@ -343,7 +347,8 @@ void kernel_main(uint32_t magic, uint32_t mboot_ptr) {
   extern void demo_a(void *), demo_b(void *);
   con_puts("[OK] Scheduler online (threads A/B).\n");
 #endif
-  con_puts("\n[SUCCESS] Copper Kernel core initialized!\n");
+  con_puts("\n");
+  ksuccess("Copper Kernel core initialized!");
 #ifdef CONFIG_SCHED
 #ifdef CONFIG_RUN_INIT
   con_puts("[RUNNING] Running init.\n");

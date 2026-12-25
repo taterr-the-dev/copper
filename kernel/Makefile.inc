@@ -1,6 +1,7 @@
 CFILES += kernel/main.c \
           kernel/string.c \
           kernel/console.c \
+          kernel/klog.c \
           kernel/panic.c \
           kernel/kmalloc.c \
           kernel/bcache.c \

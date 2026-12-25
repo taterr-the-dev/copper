@@ -14,6 +14,8 @@ struct fs_file {
     uint32_t uid;
     uint32_t gid;
     uint32_t nlink;
+    uint32_t rdev_major;
+    uint32_t rdev_minor;
     struct fs_ops *ops;
 #ifdef CONFIG_TTY
     void *tty;
