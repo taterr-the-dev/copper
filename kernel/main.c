@@ -72,7 +72,7 @@ void kernel_main(uint32_t magic, uint32_t mboot_ptr) {
   klog("Copper kernel log ring initialized");
   kprint("Copper kernel print path online");
   con_puts("\n=====================================\n");
-  con_puts("  Copper Kernel v0.2-rc3\n");
+  con_puts("  Copper Kernel v0.2\n");
   con_puts("=====================================\n");
 
   if (magic == 0x2BADB002)
