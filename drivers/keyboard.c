@@ -99,7 +99,7 @@ void keyboard_irq(void) {
       if (current && current->pid > 0) {
         send_signal(current->pid, 2);
       }
-      con_puts("^C\n");
+      con_puts_raw("^C\n");
       ctrl_pressed = 0;
       return;
     }
