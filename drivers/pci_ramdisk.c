@@ -38,12 +38,12 @@ int pci_ramdisk_init(void) {
 								uint64_t cr3 = arch_read_cr3();
                 for (int i = 0; i < 16384; i++) {
                     vm_map((uint64_t *)cr3, 
-                           0xFFFF800000000000ULL + i * 4096,
+                           0xFFFF880000000000ULL + i * 4096,
                            ramdisk.mmio_phys + i * 4096, 
                            0x03);
                 }
                 
-                ramdisk.mmio_base = (void *)0xFFFF800000000000ULL;
+                ramdisk.mmio_base = (void *)0xFFFF880000000000ULL;
                 ramdisk.size = 64 * 1024 * 1024;
                 ramdisk.active = 1;
                 

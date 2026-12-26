@@ -2,6 +2,7 @@
 #include <kernel/io.h>
 #include <kernel/console.h>
 #include <kernel/pci.h>
+#include <kernel/pmm.h>
 #include <kernel/tty.h>
 
 extern void hex64(uint64_t v);
@@ -26,13 +27,6 @@ static uint32_t __attribute__((aligned(4096))) uhci_frame_list[1024];
 static void uhci_write16(uint16_t base, uint8_t offset, uint16_t val) { outw(base + offset, val); }
 static uint16_t uhci_read16(uint16_t base, uint8_t offset) { return inw(base + offset); }
 static void uhci_write32(uint16_t base, uint8_t offset, uint32_t val) { outl(base + offset, val); }
-
-uint64_t virt_to_phys(uint64_t addr) {
-  if (addr >= 0xFFFF800000000000ULL) {
-    return addr - 0xFFFF800000000000ULL;
-  }
-  return addr;
-}
 
 struct uhci_td {
   volatile uint32_t link;

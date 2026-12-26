@@ -93,7 +93,6 @@ void e1000_init() {
     for (int slot = 0; slot < 32; slot++) {
       if (pci_config_read32(bus, slot, 0, 0) == 0x100E8086) {
         uint32_t mmio_phys = pci_config_read32(bus, slot, 0, 0x10) & ~0xF;
-        uint64_t cr3 = arch_read_cr3();
         for (int p = 0; p < 32; p++)
           vm_map_kernel_shared(E1000_MMIO_VA + p * 0x1000,
                                mmio_phys + p * 0x1000, 0x03);
@@ -129,27 +128,23 @@ void e1000_init() {
         e1000_reg_write(0x05404, rar_high);
 
         uint64_t rx_p = pmm_alloc();
-        vm_map((uint64_t *)cr3, rx_p, rx_p, 0x1B);
-        rx_ring = (struct e1000_rx_desc *)rx_p;
+        rx_ring = (struct e1000_rx_desc *)phys_to_virt(rx_p);
         rx_ring_phys = (uint32_t)rx_p;
 
         uint64_t tx_p = pmm_alloc();
-        vm_map((uint64_t *)cr3, tx_p, tx_p, 0x1B);
-        tx_ring = (struct e1000_tx_desc *)tx_p;
+        tx_ring = (struct e1000_tx_desc *)phys_to_virt(tx_p);
         tx_ring_phys = (uint32_t)tx_p;
 
         for (int i = 0; i < NUM_RX_DESC; i++) {
           uint64_t buf_p = pmm_alloc();
-          vm_map((uint64_t *)cr3, buf_p, buf_p, 0x1B);
-          rx_buffers[i] = (uint8_t *)buf_p;
+          rx_buffers[i] = (uint8_t *)phys_to_virt(buf_p);
           rx_ring[i].addr = buf_p;
           rx_ring[i].status = 0;
         }
 
         for (int i = 0; i < NUM_TX_DESC; i++) {
           uint64_t buf_p = pmm_alloc();
-          vm_map((uint64_t *)cr3, buf_p, buf_p, 0x1B);
-          tx_buffers[i] = (uint8_t *)buf_p;
+          tx_buffers[i] = (uint8_t *)phys_to_virt(buf_p);
           tx_ring[i].addr = buf_p;
           tx_ring[i].status = 0x01;
         }

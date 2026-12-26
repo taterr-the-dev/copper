@@ -3,6 +3,7 @@
 #include <drivers/vga.h>
 #include <kernel/types.h>
 #include <kernel/io.h>
+#include <kernel/pmm.h>
 
 #ifndef CONFIG_VGA_WIDTH
 #define CONFIG_VGA_WIDTH 80
@@ -13,7 +14,8 @@
 #define VGA_W CONFIG_VGA_WIDTH
 #define VGA_H CONFIG_VGA_HEIGHT
 
-static volatile uint16_t *vga_mem = (volatile uint16_t *)0xB8000;
+static volatile uint16_t *vga_mem =
+    (volatile uint16_t *)(PHYS_MAP_BASE + 0xB8000);
 static int row = 0, col = 0;
 
 static void vga_update_cursor(void) {

@@ -18,20 +18,35 @@ extern void hex64(uint64_t v);
 extern uint64_t g_fb_phys;
 extern uint64_t g_fb_size;
 #define EXEC_BUF_SIZE (4 * 1024 * 1024)
-#define EXEC_BUF_VA 0x80000000ULL
 
 static uint8_t *exec_buf = NULL;
+static struct task *exec_lock_owner = NULL;
+
+static int exec_lock_acquire(void) {
+  struct task *me = current;
+  for (;;) {
+    struct task *expected = NULL;
+    if (__atomic_compare_exchange_n(&exec_lock_owner, &expected, me, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return 1;
+    if (__atomic_load_n(&exec_lock_owner, __ATOMIC_ACQUIRE) == me)
+      return 0;
+    yield();
+  }
+}
+
+static void exec_lock_release(void) {
+  __atomic_store_n(&exec_lock_owner, NULL, __ATOMIC_RELEASE);
+}
 
 static uint8_t *exec_buf_get(void) {
   if (exec_buf)
     return exec_buf;
-  for (int i = 0; i < EXEC_BUF_SIZE / 4096; i++) {
-    uint64_t pg = pmm_alloc();
-    if (!pg)
-      return NULL;
-    vm_map((uint64_t *)boot_cr3, EXEC_BUF_VA + i * 4096, pg, 0x07);
-  }
-  exec_buf = (uint8_t *)EXEC_BUF_VA;
+  uint64_t base = pmm_alloc_contig_top(EXEC_BUF_SIZE / 4096, 0x4000000ULL,
+                                       0x40000000ULL);
+  if (!base)
+    return NULL;
+  exec_buf = (uint8_t *)phys_to_virt(base);
   return exec_buf;
 }
 
@@ -81,7 +96,7 @@ static uint64_t load_mem(uint8_t *b, uint64_t *cr3, uint64_t base, char *interp,
         kfree(pages);
         return 0;
       }
-      memset((void *)pg, 0, 4096);
+      memset(phys_to_virt(pg), 0, 4096);
       pages[j] = pg;
     }
 
@@ -99,7 +114,8 @@ static uint64_t load_mem(uint8_t *b, uint64_t *cr3, uint64_t base, char *interp,
         uint64_t copy_len = 4096 - off;
         if (copy_len > remaining)
           copy_len = remaining;
-        memcpy((void *)(pg + off), (void *)(src + offset_in_seg), copy_len);
+        memcpy((uint8_t *)phys_to_virt(pg) + off,
+               (const void *)(src + offset_in_seg), copy_len);
 
         offset_in_seg += copy_len;
         remaining -= copy_len;
@@ -121,7 +137,7 @@ static uint64_t load_mem(uint8_t *b, uint64_t *cr3, uint64_t base, char *interp,
         uint64_t zero_len = 4096 - off;
         if (zero_len > remaining)
           zero_len = remaining;
-        memset((void *)(pg + off), 0, zero_len);
+        memset((uint8_t *)phys_to_virt(pg) + off, 0, zero_len);
 
         offset_in_seg += zero_len;
         remaining -= zero_len;
@@ -143,7 +159,7 @@ static uint64_t copy_str_to_user(uint64_t *frames, int num_frames,
   if (frame_idx >= num_frames)
     return 0;
   uint64_t pg = frames[frame_idx];
-  memcpy((void *)(pg + offset_in_frame), str, len);
+  memcpy((uint8_t *)phys_to_virt(pg) + offset_in_frame, str, len);
   return user_addr;
 }
 
@@ -153,7 +169,10 @@ static int exec_abort(uint64_t saved_cr3, uint64_t *new_cr3, int rc) {
   return rc;
 }
 
-int execve(const char *path, char *const *argv, char *const *envp) {
+int execve(const char *path, char *const *argv, char *const *envp);
+
+static int execve_locked(const char *path, char *const *argv,
+                         char *const *envp) {
   proc_exec_prepare();
   close_cloexec_fds(current->tgid);
   static char resolved_path[256];
@@ -324,7 +343,7 @@ int execve(const char *path, char *const *argv, char *const *envp) {
       pmm_free(frames[i]);
       return exec_abort(saved_cr3, new_cr3, -ENOMEM);
     }
-    memset((void *)frames[i], 0, 4096);
+    memset(phys_to_virt(frames[i]), 0, 4096);
   }
 
   uint64_t stacktop = USTACK_VA + USTACK_NP * 4096;
@@ -346,7 +365,7 @@ int execve(const char *path, char *const *argv, char *const *envp) {
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     uint64_t seed = ((uint64_t)hi << 32) | lo;
-    uint8_t *rand_buf = (uint8_t *)(pg + offset_in_frame);
+    uint8_t *rand_buf = (uint8_t *)phys_to_virt(pg) + offset_in_frame;
     for (int i = 0; i < 16; i++) {
       seed = seed * 6364136223846793005UL + 1442695040888963407UL;
       rand_buf[i] = (uint8_t)(seed >> 33);
@@ -409,7 +428,7 @@ int execve(const char *path, char *const *argv, char *const *envp) {
     int frame_idx = offset_in_stack / 4096;
     uint64_t offset_in_frame = offset_in_stack % 4096;
     uint64_t pg = frames[frame_idx];
-    memcpy((void *)(pg + offset_in_frame), "x86_64", 7);
+    memcpy((uint8_t *)phys_to_virt(pg) + offset_in_frame, "x86_64", 7);
   }
   auxv[ai++] = AT_PLATFORM;
   auxv[ai++] = platform_addr;
@@ -420,7 +439,8 @@ int execve(const char *path, char *const *argv, char *const *envp) {
     int frame_idx = offset_in_stack / 4096;
     uint64_t offset_in_frame = offset_in_stack % 4096;
     uint64_t pg = frames[frame_idx];
-    memcpy((void *)(pg + offset_in_frame), k_path, strlen(k_path) + 1);
+    memcpy((uint8_t *)phys_to_virt(pg) + offset_in_frame, k_path,
+           strlen(k_path) + 1);
   }
   auxv[ai++] = AT_EXECFN;
   auxv[ai++] = execfn_addr;
@@ -434,7 +454,7 @@ int execve(const char *path, char *const *argv, char *const *envp) {
   uint64_t offset_in_frame = offset_in_stack % 4096;
   uint64_t pg = frames[frame_idx];
 
-  uint64_t *p = (uint64_t *)(pg + offset_in_frame);
+  uint64_t *p = (uint64_t *)((uint8_t *)phys_to_virt(pg) + offset_in_frame);
   *p++ = argc;
   for (int i = 0; i < argc; i++)
     *p++ = aptr[i];
@@ -474,12 +494,12 @@ int execve(const char *path, char *const *argv, char *const *envp) {
   }
   if (tls_page) {
     uint64_t tls_va = 0x00007FFF80000000ULL;
-    memset((void *)tls_page, 0, 4096);
+    memset(phys_to_virt(tls_page), 0, 4096);
 
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     uint64_t canary = ((uint64_t)hi << 32) | lo;
-    *(uint64_t *)(tls_page + 0x28) = canary;
+    *(uint64_t *)((uint8_t *)phys_to_virt(tls_page) + 0x28) = canary;
 
     current->fsbase = tls_va;
     __asm__ volatile("wrmsr" ::"c"(0xC0000100),
@@ -492,6 +512,16 @@ int execve(const char *path, char *const *argv, char *const *envp) {
   if (old_cr3 && old_cr3 != boot_cr3)
     vm_free_as((uint64_t *)old_cr3);
   reset_mm_state(current->tgid);
+  if (__atomic_load_n(&exec_lock_owner, __ATOMIC_ACQUIRE) == current)
+    exec_lock_release();
   enter_usermode(final_entry, R);
   return 0;
+}
+
+int execve(const char *path, char *const *argv, char *const *envp) {
+  int owned = exec_lock_acquire();
+  int rc = execve_locked(path, argv, envp);
+  if (owned)
+    exec_lock_release();
+  return rc;
 }

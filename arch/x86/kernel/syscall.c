@@ -1347,7 +1347,7 @@ static int64_t sys_brk(uint64_t a) {
         pmm_free(pg);
         break;
       }
-      memset((void *)pg, 0, 4096);
+      memset(phys_to_virt(pg), 0, 4096);
       cur += 4096;
       spin_lock_irqsave(mmap_lock_of(pid), &fl);
       user_brk_cur[pid] = cur;
@@ -1385,14 +1385,11 @@ __attribute__((unused)) static size_t mmap_off = 0;
 __attribute__((unused)) static void mmap_arena_get(void) {
   if (mmap_arena)
     return;
-  uint64_t b = pmm_alloc();
+  uint64_t b = pmm_alloc_contig_top(4194304 / 4096, 0x4000000ULL, 0x40000000ULL);
   if (!b)
     return;
-  for (int i = 1; i < 4194304 / 4096; i++) {
-    if (!pmm_alloc())
-      return;
-  }
-  mmap_arena = (uint8_t *)b;
+  mmap_arena = (uint8_t *)phys_to_virt(b);
+  memset(mmap_arena, 0, 4194304);
 }
 
 
@@ -1430,7 +1427,7 @@ int handle_file_page_fault(uint64_t addr, uint64_t err_code) {
   uint64_t phys_page = pmm_alloc();
   if (!phys_page)
     return 0;
-  memset((void *)phys_page, 0, 4096);
+  memset(phys_to_virt(phys_page), 0, 4096);
 
   uint64_t offset_in_vma = page_addr - v.start;
   uint64_t file_offset = v.file_offset + offset_in_vma;
@@ -1449,7 +1446,7 @@ int handle_file_page_fault(uint64_t addr, uint64_t err_code) {
     }
 
     if (to_read > 0) {
-      vfs_read(f, (void *)phys_page, to_read);
+      vfs_read(f, phys_to_virt(phys_page), to_read);
     }
     f->pos = old_pos;
   }
@@ -1536,7 +1533,7 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
     for (size_t off = 0; off < len; off += 4096) {
       uint64_t pg = pmm_alloc();
       if (!pg) break;
-      memset((void *)pg, 0, 4096);
+      memset(phys_to_virt(pg), 0, 4096);
 
       uint64_t file_off = o + off;
       uint64_t fdfl;
@@ -1556,7 +1553,7 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
         if (file_off + to_read > mf->size)
           to_read = mf->size - file_off;
         if (to_read > 0)
-          vfs_read(mf, (void *)pg, to_read);
+          vfs_read(mf, phys_to_virt(pg), to_read);
         mf->pos = old_pos;
       }
       spin_unlock_irqrestore(fd_lock_of(pid), fdfl);
@@ -1594,7 +1591,7 @@ static int64_t sys_mmap(uint64_t a, size_t len, int p, int f, int fd,
           munmap_page(current->cr3, va_anon + u);
         return -ENOMEM;
       }
-      memset((void *)fr, 0, 4096);
+      memset(phys_to_virt(fr), 0, 4096);
     }
     return va_anon;
   }

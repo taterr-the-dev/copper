@@ -61,14 +61,16 @@ lm64_entry:
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %ss
-    movl $0x10000008, (0x7FF0)
+    movabs $0xFFFF800000000000 + 0x7000 + (lm64_high - trampoline_start), %rax
+    jmp *%rax
+    .p2align 4
+lm64_high:
     movabs $0x7000 + (cpu_id_ptr - trampoline_start), %rax
     mov (%rax), %edi
     movabs $0x7000 + (stack_ptr - trampoline_start), %rax
     mov (%rax), %rsp
     movabs $0x7000 + (cr3_ptr - trampoline_start), %rax
     mov (%rax), %rsi
-    movl $0x10000009, (0x7FF0)
     mov %rsi, %cr3
     movabs $smp_ap_c_entry, %rax
     jmp  *%rax

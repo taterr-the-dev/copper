@@ -8,6 +8,7 @@
 #include <kernel/lapic.h>
 #include <kernel/proc.h>
 #include <kernel/arch.h>
+#include <kernel/pmm.h>
 
 extern uint8_t trampoline_start;
 extern uint8_t trampoline_end;
@@ -205,23 +206,24 @@ void smp_ap_c_entry(uint32_t cpu_id) {
 void smp_init(void) {
     con_puts("[SMP] Initializing...\n");
     size_t n = &trampoline_end - &trampoline_start;
-    memcpy((void *)TRAMP_PHYS, &trampoline_start, n);
-    uint64_t *pml4 = (uint64_t *)0x8000;
-    uint64_t *pdpt = (uint64_t *)0x9000;
-    uint64_t *pd   = (uint64_t *)0xA000;
+    memcpy(phys_to_virt(TRAMP_PHYS), &trampoline_start, n);
+    uint64_t *pml4 = (uint64_t *)phys_to_virt(0x8000);
+    uint64_t *pdpt = (uint64_t *)phys_to_virt(0x9000);
+    uint64_t *pd   = (uint64_t *)phys_to_virt(0xA000);
     memset(pml4, 0, 4096);
     memset(pdpt, 0, 4096);
     memset(pd,   0, 4096);
     pml4[0] = 0x9000 | 3;
+    pml4[256] = 0x9000 | 3;
     pdpt[0] = 0xA000 | 3;
     pd[0]   = 0x0000 | 0x83;
     uint64_t kcr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(kcr3));
     for (uint32_t i = 1; i < (uint32_t)acpi.cpu_count; i++) {
         uint32_t apic = acpi.cpu_apic_ids[i];
-        *(volatile uint32_t *)(TRAMP_PHYS + (uintptr_t)off_cpu_id) = i;
-        *(volatile uint64_t *)(TRAMP_PHYS + (uintptr_t)off_stack)  = gdt_get_ap_stack(i);
-        *(volatile uint64_t *)(TRAMP_PHYS + (uintptr_t)off_cr3)    = kcr3;
+        *(volatile uint32_t *)phys_to_virt(TRAMP_PHYS + (uintptr_t)off_cpu_id) = i;
+        *(volatile uint64_t *)phys_to_virt(TRAMP_PHYS + (uintptr_t)off_stack)  = gdt_get_ap_stack(i);
+        *(volatile uint64_t *)phys_to_virt(TRAMP_PHYS + (uintptr_t)off_cr3)    = kcr3;
         ap_started = 0;
         lap_write(0x310, apic << 24);
         lap_write(0x300, 0x00004500);

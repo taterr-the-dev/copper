@@ -833,7 +833,7 @@ void alloc_fresh_stack(struct task *t) {
     uint64_t pg = pmm_alloc();
     if (!pg)
       return;
-    memset((void *)pg, 0, 4096);
+    memset(phys_to_virt(pg), 0, 4096);
     vm_map((uint64_t *)t->cr3, USTACK_VA + i * 4096, pg, 0x07);
     t->ustack_frames[i] = pg;
   }

@@ -65,7 +65,7 @@ uint64_t pmm_alloc(void) {
     }
     spin_unlock_irqrestore(&pmm_lock, flags);
     if (a) {
-        memset((void *)a, 0, 4096);
+        memset(phys_to_virt(a), 0, 4096);
         return a;
     }
     if (!oom_reported) {

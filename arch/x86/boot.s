@@ -46,14 +46,35 @@ _start:
     jz .halt
     mov $pml4, %eax
     mov %eax, %cr3
-    mov $pdpt, %eax
+    mov $pdpt_low, %eax
     or $0x03, %eax
     mov %eax, pml4
-    mov $pd, %eax
+    mov $pd_low, %eax
     or $0x03, %eax
-    mov %eax, pdpt
-    # Fill PD: 512 x 2MB pages = 1GB identity map
-    mov $pd, %ebp
+    mov %eax, pdpt_low
+    mov $_kernel_end, %ecx
+    sub $0x10000000, %ecx
+    add $0x1FFFFF, %ecx
+    shr $21, %ecx
+    mov $pd_low, %ebp
+    add $1024, %ebp
+    mov $0x10000083, %eax
+    test %ecx, %ecx
+    jz 3f
+2:
+    mov %eax, (%ebp)
+    add $0x200000, %eax
+    add $8, %ebp
+    dec %ecx
+    jnz 2b
+3:
+    mov $pdpt_phys, %eax
+    or $0x03, %eax
+    mov %eax, pml4 + 2048
+    mov $pd_phys, %eax
+    or $0x03, %eax
+    mov %eax, pdpt_phys
+    mov $pd_phys, %ebp
     mov $0x83, %eax
     xor %ecx, %ecx
 1:
@@ -95,9 +116,11 @@ long_mode_start:
     jmp .halt64
 .section .data
 .align 4096
-pml4:  .space 4096, 0
-pdpt:  .space 4096, 0
-pd:    .space 4096, 0
+pml4:      .space 4096, 0
+pdpt_low:  .space 4096, 0
+pd_low:    .space 4096, 0
+pdpt_phys: .space 4096, 0
+pd_phys:   .space 4096, 0
 .section .bss
 .align 16
 stack_bottom:

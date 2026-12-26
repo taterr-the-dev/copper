@@ -5,6 +5,7 @@
 #include <kernel/gdt.h>
 #include <kernel/idt.h>
 #include <kernel/panic.h>
+#include <kernel/pmm.h>
 #include <kernel/types.h>
 #ifdef CONFIG_INTERRUPTS
 #include <kernel/interrupts.h>
@@ -93,7 +94,7 @@ void kernel_main(uint32_t magic, uint32_t mboot_ptr) {
   mb_init((uint64_t)(uint32_t)mboot_ptr);
   {
     extern char _kernel_end[];
-    uint64_t kend = ((uint64_t)_kernel_end + 0xFFF) & ~0xFFFULL;
+    uint64_t kend = ((uint64_t)_kernel_end + 0x1FFFFFULL) & ~0x1FFFFFULL;
     pmm_reserve(0x10000000, kend);
     con_puts("[OK] pmm: kernel reserved up to ");
     {
@@ -110,7 +111,7 @@ void kernel_main(uint32_t magic, uint32_t mboot_ptr) {
 #endif
   acpi_init();
   acpi_bus_init();
-  struct multiboot_info *mbi = (struct multiboot_info *)(uint64_t)mboot_ptr;
+  struct multiboot_info *mbi = (struct multiboot_info *)phys_to_virt((uint64_t)mboot_ptr);
   if (mbi->flags & (1 << 12)) {
     con_puts("[VESA] Framebuffer detected!\n");
     con_puts("[VESA] Resolution: ");

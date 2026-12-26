@@ -8,8 +8,6 @@
 #define PAGE_MASK (~(PAGE_SIZE - 1))
 #define PAGE_ALIGN(addr) (((addr) + PAGE_SIZE - 1) & PAGE_MASK)
 
-extern uint64_t boot_cr3;
-
 int elf_validate(const uint8_t *img, size_t size) {
   if (size < sizeof(Elf64_Ehdr))
     return -1;
@@ -51,6 +49,7 @@ static int elf_load_segment(const uint8_t *img, size_t img_size,
   uint64_t vaddr_end = vaddr + phdr->p_memsz;
   uint64_t aligned_vaddr = vaddr & PAGE_MASK;
   uint64_t aligned_vaddr_end = PAGE_ALIGN(vaddr_end);
+  uint64_t file_end = vaddr + phdr->p_filesz;
   for (uint64_t addr = aligned_vaddr; addr < aligned_vaddr_end;
        addr += PAGE_SIZE) {
     uint64_t page = pmm_alloc();
@@ -64,10 +63,17 @@ static int elf_load_segment(const uint8_t *img, size_t img_size,
     if (!(phdr->p_flags & PF_X))
       flags |= 0x04;
     vm_map((uint64_t *)cr3, addr, page, flags);
-    memset((void *)page, 0, PAGE_SIZE);
-  }
-  if (phdr->p_filesz > 0) {
-    memcpy((void *)vaddr, img + phdr->p_offset, phdr->p_filesz);
+    memset(phys_to_virt(page), 0, PAGE_SIZE);
+    uint64_t copy_start = vaddr > addr ? vaddr : addr;
+    uint64_t copy_end = addr + PAGE_SIZE;
+    if (copy_end > file_end)
+      copy_end = file_end;
+    if (copy_start < copy_end) {
+      uint64_t src_off = phdr->p_offset + (copy_start - vaddr);
+      uint64_t dst_off = copy_start - addr;
+      memcpy((uint8_t *)phys_to_virt(page) + dst_off, img + src_off,
+             copy_end - copy_start);
+    }
   }
 
   return 0;
@@ -128,8 +134,13 @@ int elf_load_interp(const uint8_t *img, size_t size, uint64_t *entry,
 
 int elf_load(const uint8_t *img, size_t size, uint64_t *entry) {
   uint64_t phdr_addr, phdr_num, phdr_size, interp_addr;
-  return elf_load_full(img, size, entry, &phdr_addr, &phdr_num, &phdr_size,
-                       &interp_addr, boot_cr3);
+  uint64_t *cr3 = vm_new_as();
+  if (!cr3)
+    return -1;
+  int rc = elf_load_full(img, size, entry, &phdr_addr, &phdr_num, &phdr_size,
+                         &interp_addr, (uint64_t)cr3);
+  vm_free_as(cr3);
+  return rc;
 }
 
 void elf_selftest(void) {

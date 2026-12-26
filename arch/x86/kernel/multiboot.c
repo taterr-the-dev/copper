@@ -6,13 +6,13 @@
 static uint32_t *mbi;
 
 void mb_init(uint64_t a) {
-    mbi = (uint32_t *)a;
+    mbi = (uint32_t *)phys_to_virt(a);
     uint32_t flags = mbi[0];
     con_puts("[MB] Parsing Multiboot1 Memory Map...\n");
     if (flags & (1 << 6)) {
         uint32_t mmap_length = mbi[11];
         uint32_t mmap_addr = mbi[12];
-        uint8_t *mmap = (uint8_t *)(uint64_t)mmap_addr;
+        uint8_t *mmap = (uint8_t *)phys_to_virt(mmap_addr);
         uint8_t *end = mmap + mmap_length;
         while (mmap < end) {
             uint32_t entry_size = *(uint32_t *)mmap;
@@ -38,7 +38,7 @@ int mb_module_count(void) {
 
 int mb_module(int i, uint64_t *s, uint64_t *e) {
   if (i < 0 || i >= mb_module_count()) return -1;
-  uint32_t *m = (uint32_t *)(uint64_t)mbi[5];
+  uint32_t *m = (uint32_t *)phys_to_virt(mbi[5]);
   *s = m[i * 3 + 0];
   *e = m[i * 3 + 1];
   return 0;

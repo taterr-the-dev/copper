@@ -2,13 +2,13 @@
 #include <kernel/console.h>
 #include <kernel/interrupts.h>
 #include <kernel/io.h>
+#include <kernel/pmm.h>
 #include <kernel/string.h>
 #include <kernel/types.h>
 #include <kernel/pci.h>
 
 #ifdef CONFIG_NET_RTL8139
 extern void netif_rx_packet(uint8_t *pkt, int len);
-extern uint64_t pmm_alloc(void);
 
 static uint16_t io_base = 0;
 uint8_t mac_addr[6];
@@ -46,8 +46,8 @@ static void rtl8139_irq() {
 void rtl8139_init() {
   uint64_t rx_page = pmm_alloc();
   uint64_t tx_page = pmm_alloc();
-  rx_buffer = (uint8_t *)rx_page;
-  tx_buffer = (uint8_t *)tx_page;
+  rx_buffer = (uint8_t *)phys_to_virt(rx_page);
+  tx_buffer = (uint8_t *)phys_to_virt(tx_page);
   rx_phys_addr = (uint32_t)rx_page;
   tx_phys_addr = (uint32_t)tx_page;
 

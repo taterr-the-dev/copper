@@ -1,6 +1,7 @@
 #include <autoconf.h>
 #ifdef CONFIG_KMALLOC
 #include <kernel/kmalloc.h>
+#include <kernel/pmm.h>
 #include <kernel/string.h>
 #include <kernel/spinlock.h>
 #define HEAP_SIZE (8 * 1024 * 1024)
@@ -72,7 +73,6 @@ void kfree(void *p) {
 }
 #ifdef CONFIG_VM
 #define RELOC_PAGES 4096
-extern uint64_t pmm_alloc_contig_top(size_t pages, uint64_t min_addr, uint64_t max_addr);
 extern void con_puts(const char *s);
 void kmalloc_relocate(void) {
   uint64_t base = pmm_alloc_contig_top(RELOC_PAGES, 0x4000000ULL, 0x40000000ULL);
@@ -80,7 +80,7 @@ void kmalloc_relocate(void) {
     con_puts("[KMALLOC] no high region available, staying in boot heap\n");
     return;
   }
-  struct hdr *a = (struct hdr *)base;
+  struct hdr *a = (struct hdr *)phys_to_virt(base);
   a->size = RELOC_PAGES * 4096 - sizeof(struct hdr);
   a->free = 1;
   a->next = 0;

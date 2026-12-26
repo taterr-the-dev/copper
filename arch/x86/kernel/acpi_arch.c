@@ -1,19 +1,12 @@
 #include <kernel/acpi.h>
 #include <kernel/arch.h>
+#include <kernel/pmm.h>
 #include <kernel/string.h>
 #include <kernel/io.h>
 
-extern void vm_map(uint64_t *cr3, uint64_t va, uint64_t pa, uint64_t flags);
-
-#define ACPI_MAP_BASE 0xFFFFFF8000000000ULL
-
 void *arch_acpi_map_phys(uint64_t phys_addr, size_t size) {
-    uint64_t cr3 = arch_read_cr3();
-    uint64_t va = ACPI_MAP_BASE + phys_addr;
-    for (size_t i = 0; i < size; i += 4096) {
-        vm_map((uint64_t *)cr3, va + i, (phys_addr + i) & ~0xFFF, 0x03);
-    }
-    return (void *)va;
+    (void)size;
+    return phys_to_virt(phys_addr);
 }
 
 static struct acpi_rsdp *scan_region(uint64_t start, uint64_t end) {
