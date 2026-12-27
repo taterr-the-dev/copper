@@ -12,6 +12,9 @@
 
 static uint8_t bmp[NF / 8];
 static uint32_t refs[NF];
+static uint16_t table_refs[NF];
+static uint8_t check_bmp[NF / 8];
+static uint8_t check_heads[NF / 8];
 static int32_t free_head[MAX_ORDER + 1];
 static int32_t free_next[NF];
 static int32_t free_prev[NF];
@@ -130,6 +133,11 @@ static void free_block_locked(size_t pfn, unsigned int order) {
     size_t pages = 1ULL << order;
     for (size_t k = 0; k < pages; k++) {
         size_t p = pfn + k;
+        if (table_refs[p])
+            return;
+    }
+    for (size_t k = 0; k < pages; k++) {
+        size_t p = pfn + k;
         page_mark_free(p);
         refs[p] = 0;
     }
@@ -141,6 +149,7 @@ static void free_block_locked(size_t pfn, unsigned int order) {
 void pmm_init(void) {
     memset(bmp, 0xFF, sizeof(bmp));
     memset(refs, 0, sizeof(refs));
+    memset(table_refs, 0, sizeof(table_refs));
     managed_pages = 0;
     free_pages = 0;
     buddy_ready = 0;
@@ -261,7 +270,7 @@ void pmm_ref(uint64_t a) {
     size_t i = a / 4096;
     uint64_t flags;
     spin_lock_irqsave(&pmm_lock, &flags);
-    if (i < NF && refs[i] && refs[i] < 0xFFFFFFFFu) refs[i]++;
+    if (i < NF && refs[i] && !table_refs[i] && refs[i] < 0xFFFFFFFFu) refs[i]++;
     spin_unlock_irqrestore(&pmm_lock, flags);
 }
 
@@ -282,7 +291,7 @@ int pmm_cow_claim(uint64_t a) {
     uint64_t flags;
     int r = -1;
     spin_lock_irqsave(&pmm_lock, &flags);
-    if (i < NF && refs[i]) {
+    if (i < NF && refs[i] && !table_refs[i]) {
         if (refs[i] == 1) {
             r = 1;
         } else if (refs[i] < 0xFFFFFFFFu) {
@@ -310,14 +319,15 @@ void pmm_free_order(uint64_t a, unsigned int order) {
     if (!buddy_ready)
         buddy_build_locked();
     if (order == 0) {
-        if (refs[pfn]) {
+        if (!table_refs[pfn] && refs[pfn]) {
             if (--refs[pfn] == 0)
                 free_block_locked(pfn, 0);
         }
     } else {
         int ok = 1;
         for (size_t k = 0; k < pages; k++) {
-            if (page_free(pfn + k) || refs[pfn + k] != 1) {
+            if (table_refs[pfn + k] || page_free(pfn + k) ||
+                refs[pfn + k] != 1) {
                 ok = 0;
                 break;
             }
@@ -330,6 +340,115 @@ void pmm_free_order(uint64_t a, unsigned int order) {
 
 void pmm_free(uint64_t a) {
     pmm_free_order(a, 0);
+}
+
+uint64_t pmm_alloc_table(void) {
+    uint64_t a = pmm_alloc_order(0);
+    if (!a)
+        return 0;
+    size_t pfn = a / 4096;
+    uint64_t flags;
+    spin_lock_irqsave(&pmm_lock, &flags);
+    if (pfn < NF && !page_free(pfn) && refs[pfn] == 1 &&
+        !table_refs[pfn]) {
+        table_refs[pfn] = 1;
+    } else {
+        spin_unlock_irqrestore(&pmm_lock, flags);
+        pmm_free(a);
+        return 0;
+    }
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return a;
+}
+
+void pmm_free_table(uint64_t a) {
+    if (a < LOW_RESERVE || (a & 4095))
+        return;
+    size_t pfn = a / 4096;
+    if (pfn >= NF)
+        return;
+    uint64_t flags;
+    spin_lock_irqsave(&pmm_lock, &flags);
+    if (!buddy_ready)
+        buddy_build_locked();
+    if (table_refs[pfn]) {
+        table_refs[pfn]--;
+        if (!table_refs[pfn] && !page_free(pfn) && refs[pfn]) {
+            if (--refs[pfn] == 0)
+                free_block_locked(pfn, 0);
+        }
+    }
+    spin_unlock_irqrestore(&pmm_lock, flags);
+}
+
+int pmm_check_invariants(void) {
+    uint64_t flags;
+    spin_lock_irqsave(&pmm_lock, &flags);
+    if (!buddy_ready)
+        buddy_build_locked();
+    int ok = 1;
+    uint64_t listed = 0;
+    memset(check_bmp, 0, sizeof(check_bmp));
+    memset(check_heads, 0, sizeof(check_heads));
+    for (unsigned int order = 0; order <= MAX_ORDER && ok; order++) {
+        int32_t prev = -1;
+        int32_t p = free_head[order];
+        uint64_t count = 0;
+        size_t pages = 1ULL << order;
+        while (p >= 0) {
+            if ((uint64_t)p >= NF || ++count > (NF >> order) ||
+                free_order[p] != (int8_t)order || free_prev[p] != prev ||
+                ((uint64_t)p & (pages - 1)) ||
+                (uint64_t)p + pages > NF) {
+                ok = 0;
+                break;
+            }
+            check_heads[p >> 3] |= (uint8_t)(1u << (p & 7));
+            for (size_t k = 0; k < pages; k++) {
+                size_t idx = (size_t)p + k;
+                uint8_t bit = (uint8_t)(1u << (idx & 7));
+                if (!page_free(idx) || refs[idx] || table_refs[idx] ||
+                    (check_bmp[idx >> 3] & bit)) {
+                    ok = 0;
+                    break;
+                }
+                check_bmp[idx >> 3] |= bit;
+            }
+            listed += pages;
+            prev = p;
+            p = free_next[p];
+        }
+    }
+    if (ok && listed != free_pages)
+        ok = 0;
+    uint64_t bitmap_free = 0;
+    for (size_t i = 0; i < NF && ok; i++) {
+        uint8_t bit = (uint8_t)(1u << (i & 7));
+        if (page_free(i)) {
+            bitmap_free++;
+            if (!(check_bmp[i >> 3] & bit) || refs[i] || table_refs[i] ||
+                free_next[i] < -1 || free_prev[i] < -1)
+                ok = 0;
+            if (free_order[i] >= 0) {
+                if (free_order[i] > MAX_ORDER ||
+                    !(check_heads[i >> 3] & bit) || free_order[i] < 0)
+                    ok = 0;
+            } else if (free_order[i] != -1 || free_next[i] != -1 ||
+                       free_prev[i] != -1) {
+                ok = 0;
+            }
+        } else if (free_order[i] != -1 || free_next[i] != -1 ||
+                   free_prev[i] != -1 ||
+                   (table_refs[i] && refs[i] == 0)) {
+            ok = 0;
+        }
+    }
+    if (ok && bitmap_free != free_pages)
+        ok = 0;
+    if (ok && free_pages > managed_pages)
+        ok = 0;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return ok;
 }
 
 void pmm_stats(uint64_t *total, uint64_t *free_pages_out) {

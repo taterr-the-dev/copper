@@ -41,7 +41,7 @@ void vm_init(void) {
     spinlock_init(&pt_locks[i]);
 }
 static uint64_t alloc_table(void) {
-  uint64_t f = pmm_alloc();
+  uint64_t f = pmm_alloc_table();
   if (f)
     memset(phys_to_virt(f), 0, 4096);
   return f;
@@ -150,13 +150,13 @@ static void free_as_nolock(uint64_t p4_phys) {
           if ((p1[i1] & PTE_P) && (p1[i1] & 0x4))
             pmm_free(p1[i1] & MASK);
         }
-        pmm_free(p1_phys);
+        pmm_free_table(p1_phys);
       }
-      pmm_free(p2_phys);
+      pmm_free_table(p2_phys);
     }
-    pmm_free(p3_phys);
+    pmm_free_table(p3_phys);
   }
-  pmm_free(p4_phys);
+  pmm_free_table(p4_phys);
 }
 
 void vm_free_as(uint64_t *p4) {
@@ -174,9 +174,9 @@ uint64_t *vm_new_as(void) {
   uint64_t p3_phys = alloc_table();
   uint64_t p2_phys = alloc_table();
   if (!p4_phys || !p3_phys || !p2_phys) {
-    if (p4_phys) pmm_free(p4_phys);
-    if (p3_phys) pmm_free(p3_phys);
-    if (p2_phys) pmm_free(p2_phys);
+    if (p4_phys) pmm_free_table(p4_phys);
+    if (p3_phys) pmm_free_table(p3_phys);
+    if (p2_phys) pmm_free_table(p2_phys);
     return 0;
   }
   uint64_t *p4 = (uint64_t *)phys_to_virt(p4_phys);

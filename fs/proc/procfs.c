@@ -127,7 +127,8 @@ static void gen_static(int idx, char *b, int *o) {
         pdec(b, o, tot * 4);
         pstr(b, o, " kB\nMemFree:        ");
         pdec(b, o, fr * 4);
-        pstr(b, o, " kB\n");
+        pstr(b, o, " kB\nPMMCheck:       ");
+        pstr(b, o, pmm_check_invariants() ? "ok\n" : "fail\n");
         break;
     }
     case 1: pdec(b, o, timer_ticks / 100); pstr(b, o, ".00 0.00 0\n"); break;
