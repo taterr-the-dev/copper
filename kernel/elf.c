@@ -23,8 +23,45 @@ int elf_validate(const uint8_t *img, size_t size) {
     return -1;
   if (ehdr->e_type != ET_EXEC && ehdr->e_type != ET_DYN)
     return -1;
-  if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * ehdr->e_phentsize > size)
+  if (ehdr->e_phoff > size)
     return -1;
+  uint64_t phbytes = (uint64_t)ehdr->e_phnum * ehdr->e_phentsize;
+  if (phbytes > size - ehdr->e_phoff)
+    return -1;
+  return 0;
+}
+
+int elf_check_load(const uint8_t *img, size_t size, uint64_t base,
+                   uint64_t limit) {
+  if (elf_validate(img, size) < 0)
+    return -1;
+  Elf64_Ehdr *ehdr = (Elf64_Ehdr *)img;
+  if (ehdr->e_phentsize != sizeof(Elf64_Phdr) || ehdr->e_phnum == 0 ||
+      ehdr->e_phnum > 64)
+    return -1;
+  uint64_t phbytes = (uint64_t)ehdr->e_phnum * sizeof(Elf64_Phdr);
+  if (ehdr->e_phoff > size || phbytes > size - ehdr->e_phoff)
+    return -1;
+  if (base >= limit || ehdr->e_entry >= limit - base)
+    return -1;
+  Elf64_Phdr *phdr = (Elf64_Phdr *)(img + ehdr->e_phoff);
+  uint64_t span = limit - base;
+  for (int i = 0; i < ehdr->e_phnum; i++) {
+    if (phdr[i].p_type == PT_LOAD) {
+      if (phdr[i].p_filesz > phdr[i].p_memsz)
+        return -1;
+      if (phdr[i].p_offset > size ||
+          phdr[i].p_filesz > size - phdr[i].p_offset)
+        return -1;
+      if (phdr[i].p_vaddr > span ||
+          phdr[i].p_memsz > span - phdr[i].p_vaddr)
+        return -1;
+    } else if (phdr[i].p_type == PT_INTERP) {
+      if (phdr[i].p_offset > size ||
+          phdr[i].p_filesz > size - phdr[i].p_offset)
+        return -1;
+    }
+  }
   return 0;
 }
 
@@ -90,6 +127,8 @@ int elf_load_full(const uint8_t *img, size_t size, uint64_t *entry,
   Elf64_Phdr *phdr = (Elf64_Phdr *)(img + ehdr->e_phoff);
   int is_pie = (ehdr->e_type == ET_DYN);
   uint64_t base_addr = is_pie ? 0x400000 : 0;
+  if (elf_check_load(img, size, base_addr, ELF_KERNEL_VBASE) < 0)
+    return -1;
   Elf64_Phdr *interp_phdr = elf_find_phdr(ehdr, PT_INTERP);
   if (interp_phdr) {
     *interp_addr = base_addr + interp_phdr->p_vaddr;
@@ -120,6 +159,8 @@ int elf_load_interp(const uint8_t *img, size_t size, uint64_t *entry,
   Elf64_Ehdr *ehdr = (Elf64_Ehdr *)img;
   Elf64_Phdr *phdr = (Elf64_Phdr *)(img + ehdr->e_phoff);
   uint64_t base_addr = 0x7f0000000000ULL;
+  if (elf_check_load(img, size, base_addr, ELF_USER_VLIMIT) < 0)
+    return -1;
   for (int i = 0; i < ehdr->e_phnum; i++) {
     if (phdr[i].p_type == PT_LOAD) {
       if (elf_load_segment(img, size, &phdr[i], base_addr, cr3) < 0) {

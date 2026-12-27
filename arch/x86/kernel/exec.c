@@ -292,6 +292,10 @@ static int execve_locked(const char *path, char *const *argv,
   }
 
   uint64_t main_base = (e->e_type == ET_DYN) ? 0x400000 : 0;
+  if (elf_check_load(exec_buf, (size_t)read_sz, main_base,
+                     ELF_KERNEL_VBASE) < 0) {
+    return exec_abort(saved_cr3, new_cr3, -ENOEXEC);
+  }
   uint64_t main_phoff = e->e_phoff;
   uint16_t main_phnum = e->e_phnum;
   uint16_t main_phentsize = e->e_phentsize;
@@ -320,8 +324,14 @@ static int execve_locked(const char *path, char *const *argv,
   if (interp_path[0]) {
     struct fs_file if_;
     if (vfs_open(interp_path, &if_) == 0 && if_.size <= EXEC_BUF_SIZE) {
-      vfs_read(&if_, exec_buf, if_.size);
+      int64_t isz = vfs_read(&if_, exec_buf, if_.size);
       vfs_close(&if_);
+      interp_base = 0x7f0000000000ULL;
+      if (isz < 0 ||
+          elf_check_load(exec_buf, (size_t)isz, interp_base,
+                         ELF_USER_VLIMIT) < 0) {
+        return exec_abort(saved_cr3, new_cr3, -ENOEXEC);
+      }
       Elf64_Ehdr *ie = (Elf64_Ehdr *)exec_buf;
       Elf64_Phdr *iph = (Elf64_Phdr *)(exec_buf + ie->e_phoff);
       for (int i = 0; i < ie->e_phnum; i++) {
@@ -329,7 +339,6 @@ static int execve_locked(const char *path, char *const *argv,
           iph[i].p_align = 8;
         }
       }
-      interp_base = 0x7f0000000000ULL;
       interp_entry = load_mem(exec_buf, new_cr3, interp_base, 0, 0);
     }
   }

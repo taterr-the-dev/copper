@@ -25,6 +25,9 @@
 
 #define EM_X86_64 62
 
+#define ELF_KERNEL_VBASE 0x10000000ULL
+#define ELF_USER_VLIMIT 0x0000800000000000ULL
+
 #define PT_NULL 0
 #define PT_LOAD 1
 #define PT_DYNAMIC 2
@@ -197,4 +200,6 @@ typedef struct {
 int elf_load(const uint8_t *img, size_t size, uint64_t *entry);
 int elf_load_interp(const uint8_t *img, size_t size, uint64_t *entry, uint64_t cr3);
 int elf_validate(const uint8_t *img, size_t size);
+int elf_check_load(const uint8_t *img, size_t size, uint64_t base,
+                   uint64_t limit);
 void elf_selftest(void);
