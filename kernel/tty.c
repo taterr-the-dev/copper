@@ -84,8 +84,9 @@ void tty_insert_flip_char(struct tty *tty, char ch) {
 
     if (should_wake) {
       struct task *waiter = (struct task *)tty->read_waiter;
-      waiter->state = 1;
       tty->read_waiter = NULL;
+      if (waiter)
+        sched_wake_task(waiter);
     }
   }
 }

@@ -152,7 +152,54 @@ static int64_t sys_getuid(void) { return current ? current->uid : 0; }
 static int64_t sys_getgid(void) { return current ? current->gid : 0; }
 static int64_t sys_geteuid(void) { return current ? current->euid : 0; }
 static int64_t sys_getegid(void) { return current ? current->egid : 0; }
-static int64_t sys_setsid(void) { return 1; }
+static int64_t sys_setsid(void) { return proc_setsid(); }
+static int64_t sys_setpgid(int pid, int pgid) {
+  return proc_setpgid(pid, pgid);
+}
+static int64_t sys_getpgrp(void) { return proc_getpgrp(); }
+static int64_t sys_getpgid(int pid) { return proc_getpgid(pid); }
+static int64_t sys_getsid(int pid) { return proc_getsid(pid); }
+static int64_t sys_getpriority(int which, int who) {
+  return proc_getpriority(which, who);
+}
+static int64_t sys_setpriority(int which, int who, int prio) {
+  return proc_setpriority(which, who, prio);
+}
+static int64_t sys_sched_getscheduler(int pid) {
+  return proc_sched_getscheduler(pid);
+}
+static int64_t sys_sched_setscheduler(int pid, int policy, const void *param) {
+  if (!param || !access_ok(param, sizeof(int)))
+    return -EFAULT;
+  if (*(const int *)param != 0)
+    return -EINVAL;
+  return proc_sched_setscheduler(pid, policy);
+}
+static int64_t sys_sched_getparam(int pid, void *param) {
+  if (!param || !access_ok(param, sizeof(int)))
+    return -EFAULT;
+  int64_t r = proc_sched_getscheduler(pid);
+  if (r < 0)
+    return r;
+  *(int *)param = 0;
+  return 0;
+}
+static int64_t sys_sched_setparam(int pid, const void *param) {
+  if (!param || !access_ok(param, sizeof(int)))
+    return -EFAULT;
+  if (*(const int *)param != 0)
+    return -EINVAL;
+  int64_t policy = proc_sched_getscheduler(pid);
+  if (policy < 0)
+    return policy;
+  return proc_sched_setscheduler(pid, (int)policy);
+}
+static int64_t sys_sched_priority(int policy, int max) {
+  if (policy == SCHED_NORMAL || policy == SCHED_BATCH)
+    return 0;
+  (void)max;
+  return -EINVAL;
+}
 
 static int64_t sys_setuid(uint32_t u) {
   if (!current) return -EPERM;
@@ -3333,9 +3380,26 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
   case 95:
     return 0022;
   case 109:
-    return 0;
+    return sys_setpgid((int)r->rdi, (int)r->rsi);
   case 111:
-    return 1;
+    return sys_getpgrp();
+  case 140:
+    return sys_getpriority((int)r->rdi, (int)r->rsi);
+  case 141:
+    return sys_setpriority((int)r->rdi, (int)r->rsi, (int)r->rdx);
+  case 142:
+    return sys_sched_setparam((int)r->rdi, (const void *)r->rsi);
+  case 143:
+    return sys_sched_getparam((int)r->rdi, (void *)r->rsi);
+  case 144:
+    return sys_sched_setscheduler((int)r->rdi, (int)r->rsi,
+                                  (const void *)r->rdx);
+  case 145:
+    return sys_sched_getscheduler((int)r->rdi);
+  case 146:
+    return sys_sched_priority((int)r->rdi, 1);
+  case 147:
+    return sys_sched_priority((int)r->rdi, 0);
   case 157:
     return 0;
   case 202:
@@ -3536,7 +3600,9 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
   case 112:
     return sys_setsid();
   case 121:
-    return 0;
+    return sys_getpgid((int)r->rdi);
+  case 124:
+    return sys_getsid((int)r->rdi);
   case 131:
     return sys_sigaltstack((const void *)r->rdi, (void *)r->rsi);
   case 158:

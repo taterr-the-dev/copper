@@ -21,18 +21,21 @@ void timer_tick(void) {
     return;
   timer_ticks++;
   int woken = 0;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
   if (current) {
-    struct task *t = current->next;
-    struct task *start = t;
-    do {
+    struct task *head = sched_task_head();
+    struct task *t = head->next;
+    while (t != head) {
       if (t->state == T_BLOCKED && t->sleep_until > 0 && timer_ticks >= t->sleep_until) {
-        t->state = T_READY;
         t->sleep_until = 0;
+        sched_wake_locked(t);
         woken++;
       }
       t = t->next;
-    } while (t != start);
+    }
   }
+  spin_unlock_irqrestore(&sched_lock, flags);
   if (woken)
     sched_kick_idle();
 }

@@ -27,6 +27,8 @@ struct proc_task_info {
     uint32_t suid;
     uint32_t sgid;
     int pgrp;
+    int sid;
+    int nice;
     uint64_t utime;
     uint64_t stime;
     uint64_t cutime;
@@ -42,6 +44,14 @@ static void pdec(char *b, int *o, uint64_t v) {
     if (!v) t[i++] = '0';
     while (v) { t[i++] = '0' + v % 10; v /= 10; }
     while (i) b[(*o)++] = t[--i];
+}
+static void psdec(char *b, int *o, int64_t v) {
+    if (v < 0) {
+        b[(*o)++] = '-';
+        pdec(b, o, (uint64_t)(-v));
+    } else {
+        pdec(b, o, (uint64_t)v);
+    }
 }
 
 static char state_char(uint8_t st) {
@@ -94,6 +104,8 @@ static int task_snapshot(int pid, struct proc_task_info *out) {
             out->suid = t->suid;
             out->sgid = t->sgid;
             out->pgrp = t->pgrp;
+            out->sid = t->sid;
+            out->nice = t->nice;
             out->utime = t->utime_ticks;
             out->stime = t->stime_ticks;
             out->cutime = t->child_utime_ticks;
@@ -349,12 +361,18 @@ static int proc_open(void *sb, const char *path, struct fs_file *f) {
         pstr(b, &o, " ");
         pdec(b, &o, ti.ppid); pstr(b, &o, " ");
         pdec(b, &o, (uint64_t)(ti.pgrp > 0 ? ti.pgrp : 0));
-        pstr(b, &o, " 0 0 0 0 0 0 0 0 ");
+        pstr(b, &o, " ");
+        pdec(b, &o, (uint64_t)(ti.sid > 0 ? ti.sid : 0));
+        pstr(b, &o, " 0 0 0 0 0 0 0 ");
         pdec(b, &o, ti.utime); pstr(b, &o, " ");
         pdec(b, &o, ti.stime); pstr(b, &o, " ");
         pdec(b, &o, ti.cutime); pstr(b, &o, " ");
         pdec(b, &o, ti.cstime);
-        pstr(b, &o, " 20 0 ");
+        pstr(b, &o, " ");
+        psdec(b, &o, 20 + ti.nice);
+        pstr(b, &o, " ");
+        psdec(b, &o, ti.nice);
+        pstr(b, &o, " ");
         pdec(b, &o, ti.threads);
         pstr(b, &o, " 0 0 0 0\n");
     } else {

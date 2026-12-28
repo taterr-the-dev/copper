@@ -357,6 +357,7 @@ void kernel_main(uint32_t magic, uint32_t mboot_ptr) {
 #else
   con_puts("[IDLE] idle loop (threads keep running).\n");
 #endif
+  sched_boot_idle_done();
 #endif
   for (;;) {
     __asm__ volatile("sti; hlt");

@@ -35,6 +35,210 @@ static inline void fpu_load(struct task *t) {
 extern void context_switch(struct task *, struct task *);
 spinlock_t sched_lock __attribute__((aligned(64))) = SPINLOCK_INIT;
 static struct task idle_tasks[MAX_CPUS];
+#define SCHED_NICE_MIN (-20)
+#define SCHED_NICE_MAX 19
+#define SCHED_NICE0_WEIGHT 1024ULL
+#define SCHED_VRUNTIME_UNIT 1024ULL
+#define SCHED_SLEEP_CREDIT 1024ULL
+static const uint64_t sched_nice_weights[40] = {
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+    9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
+    1024,  820,   655,   526,   423,   335,   272,   215,   172,   137,
+    110,   87,    70,    56,    45,    36,    29,    23,    18,    15};
+struct sched_autogroup {
+  uint8_t used;
+  int sid;
+  uint64_t vruntime;
+};
+static struct sched_autogroup sched_groups[MAX_PROCS];
+static int sched_boot_active = 1;
+static int sched_clamp_nice(int nice) {
+  if (nice < SCHED_NICE_MIN)
+    return SCHED_NICE_MIN;
+  if (nice > SCHED_NICE_MAX)
+    return SCHED_NICE_MAX;
+  return nice;
+}
+static uint64_t sched_nice_weight(int nice) {
+  nice = sched_clamp_nice(nice);
+  return sched_nice_weights[nice - SCHED_NICE_MIN];
+}
+static uint64_t sched_vruntime_delta(uint64_t weight) {
+  if (!weight)
+    weight = 1;
+  return (SCHED_NICE0_WEIGHT * SCHED_VRUNTIME_UNIT) / weight;
+}
+static struct sched_autogroup *sched_group_locked(int sid) {
+  if (sid < 0 || sid >= MAX_PROCS)
+    return 0;
+  return &sched_groups[sid];
+}
+static uint64_t sched_min_group_vruntime_locked(void) {
+  struct task *head = &idle_tasks[0];
+  uint64_t min = 0;
+  int have = 0;
+  struct task *t = head;
+  do {
+    if ((t->pid != 0 || (sched_boot_active && t == &idle_tasks[0])) &&
+        t->state != T_DEAD) {
+      struct sched_autogroup *g = sched_group_locked(t->sid);
+      if (g && g->used) {
+        if (!have || g->vruntime < min) {
+          min = g->vruntime;
+          have = 1;
+        }
+      }
+    }
+    t = t->next;
+  } while (t != head);
+  return have ? min : 0;
+}
+static int sched_group_min_runnable_locked(struct task *except, uint64_t *out) {
+  struct task *head = &idle_tasks[0];
+  uint64_t min = 0;
+  int have = 0;
+  struct task *t = head;
+  do {
+    if (t != except &&
+        (t->pid != 0 || (sched_boot_active && t == &idle_tasks[0])) &&
+        (t->state == T_RUN || t->state == T_READY)) {
+      struct sched_autogroup *g = sched_group_locked(t->sid);
+      if (g && g->used) {
+        if (!have || g->vruntime < min) {
+          min = g->vruntime;
+          have = 1;
+        }
+      }
+    }
+    t = t->next;
+  } while (t != head);
+  if (have)
+    *out = min;
+  return have;
+}
+static void sched_group_ensure_locked(int sid) {
+  struct sched_autogroup *g = sched_group_locked(sid);
+  if (!g || g->used)
+    return;
+  uint64_t base = 0;
+  if (!sched_group_min_runnable_locked(0, &base))
+    base = sched_min_group_vruntime_locked();
+  g->used = 1;
+  g->sid = sid;
+  g->vruntime = base;
+}
+static void sched_group_reset_locked(int sid, uint64_t base) {
+  struct sched_autogroup *g = sched_group_locked(sid);
+  if (!g)
+    return;
+  g->used = 1;
+  g->sid = sid;
+  g->vruntime = base;
+}
+static void sched_group_reset_fresh_locked(int sid) {
+  uint64_t base = 0;
+  if (!sched_group_min_runnable_locked(0, &base))
+    base = sched_min_group_vruntime_locked();
+  sched_group_reset_locked(sid, base);
+}
+static uint64_t sched_group_weight_locked(int sid) {
+  uint64_t best = 0;
+  struct task *head = &idle_tasks[0];
+  struct task *t = head;
+  do {
+    if (t->pid != 0 && t->state != T_DEAD && t->sid == sid) {
+      uint64_t w = sched_nice_weight(t->nice);
+      if (w > best)
+        best = w;
+    }
+    t = t->next;
+  } while (t != head);
+  return best ? best : SCHED_NICE0_WEIGHT;
+}
+static int sched_task_min_vruntime_locked(int sid, struct task *except,
+                                          uint64_t *out) {
+  struct task *head = &idle_tasks[0];
+  uint64_t min = 0;
+  int have = 0;
+  struct task *t = head;
+  do {
+    if (t != except && t->pid != 0 && t->sid == sid &&
+        (t->state == T_RUN || t->state == T_READY)) {
+      if (!have || t->vruntime < min) {
+        min = t->vruntime;
+        have = 1;
+      }
+    }
+    t = t->next;
+  } while (t != head);
+  if (have)
+    *out = min;
+  return have;
+}
+static void sched_apply_wake_credit_locked(struct task *t) {
+  uint64_t min = 0;
+  if (sched_task_min_vruntime_locked(t->sid, t, &min)) {
+    uint64_t floor = min > SCHED_SLEEP_CREDIT ? min - SCHED_SLEEP_CREDIT : 0;
+    if (t->vruntime < floor)
+      t->vruntime = floor;
+  }
+  struct sched_autogroup *g = sched_group_locked(t->sid);
+  if (!g)
+    return;
+  if (!g->used) {
+    sched_group_ensure_locked(t->sid);
+    g = sched_group_locked(t->sid);
+    if (!g)
+      return;
+  }
+  if (sched_group_min_runnable_locked(t, &min)) {
+    uint64_t floor = min > SCHED_SLEEP_CREDIT ? min - SCHED_SLEEP_CREDIT : 0;
+    if (g->vruntime < floor)
+      g->vruntime = floor;
+  }
+}
+void sched_wake_locked(struct task *t) {
+  if (!t)
+    return;
+  if (t->state == T_BLOCKED || t->state == 0) {
+    sched_apply_wake_credit_locked(t);
+    t->state = T_READY;
+  }
+}
+struct task *sched_task_head(void) {
+  return &idle_tasks[0];
+}
+void sched_boot_idle_done(void) {
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  sched_boot_active = 0;
+  spin_unlock_irqrestore(&sched_lock, flags);
+}
+void sched_wake_task(struct task *t) {
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  sched_wake_locked(t);
+  spin_unlock_irqrestore(&sched_lock, flags);
+  sched_kick_idle();
+}
+static void sched_charge_locked(struct task *t) {
+  if (!t)
+    return;
+  if (t->pid == 0 && !(sched_boot_active && t == &idle_tasks[0]))
+    return;
+  uint64_t w = sched_nice_weight(t->nice);
+  t->vruntime += sched_vruntime_delta(w);
+  struct sched_autogroup *g = sched_group_locked(t->sid);
+  if (!g)
+    return;
+  if (!g->used)
+    sched_group_ensure_locked(t->sid);
+  g = sched_group_locked(t->sid);
+  if (g) {
+    uint64_t gw = sched_group_weight_locked(t->sid);
+    g->vruntime += sched_vruntime_delta(gw);
+  }
+}
 #define PID_WORDS (MAX_PROCS / 64)
 static uint64_t pid_map[PID_WORDS] = {1};
 static uint8_t group_nthreads[MAX_PROCS];
@@ -217,7 +421,9 @@ void sched_init_cpu(uint32_t cpu) {
 
 void scheduler_init(void) {
   __asm__ volatile("fxsave (%0)" ::"r"(fpu_tmpl()) : "memory");
+  sched_boot_active = 1;
   sched_init_cpu(0);
+  sched_group_reset_locked(0, 0);
 }
 static struct task *group_leader_locked(struct task *t) {
   struct task *x = t;
@@ -234,6 +440,13 @@ static int create_task(void (*fn)(void *), void *arg, const char *name, int same
   if (!t)
     return -1;
   memset(t, 0, sizeof *t);
+  if (current && current->pid != 0) {
+    t->nice = current->nice;
+    t->policy = current->policy;
+    t->pgrp = current->pgrp;
+    t->sid = current->sid;
+    t->vruntime = current->vruntime;
+  }
   t->stack = kmalloc(TASK_STACK);
   if (!t->stack) {
     kfree(t);
@@ -297,6 +510,16 @@ static int create_task(void (*fn)(void *), void *arg, const char *name, int same
     return -11;
   }
   t->pid = pid;
+  if (!(current && current->pid != 0)) {
+    t->nice = 0;
+    t->policy = 0;
+    t->pgrp = pid;
+    t->sid = pid;
+    t->vruntime = 0;
+    sched_group_reset_fresh_locked(pid);
+  } else {
+    sched_group_ensure_locked(t->sid);
+  }
   if (same_group) {
     t->tgid = current->tgid;
     t->parent = 0;
@@ -344,7 +567,7 @@ void task_start(int pid) {
   struct task *t = current->next, *start = t;
   do {
     if ((int)t->pid == pid && t->state == 0) {
-      t->state = T_READY;
+      sched_wake_locked(t);
       break;
     }
     t = t->next;
@@ -397,23 +620,67 @@ void sched_finish_switch(void) {
   }
 }
 
+static int sched_eligible_locked(struct task *t, struct task *cur,
+                                 uint32_t mycpu) {
+  if (!t)
+    return 0;
+  if (t->pid == 0 &&
+      !(sched_boot_active && mycpu == 0 && t == &idle_tasks[0]))
+    return 0;
+  if (t->state != T_RUN && t->state != T_READY)
+    return 0;
+  if (t != cur && t->on_cpu != 0) {
+    if (t->pid != 0 || t->on_cpu != mycpu + 1)
+      return 0;
+  }
+  return 1;
+}
+static struct task *sched_pick_locked(uint32_t mycpu) {
+  struct task *cur = current;
+  if (!cur)
+    return 0;
+  struct task *best = 0;
+  uint64_t best_gv = 0;
+  uint64_t best_vr = 0;
+  int best_sid = 0;
+  struct task *head = &idle_tasks[0];
+  struct task *n = head;
+  do {
+    if (sched_eligible_locked(n, cur, mycpu)) {
+      struct sched_autogroup *g = sched_group_locked(n->sid);
+      uint64_t gv = g && g->used ? g->vruntime : 0;
+      if (!best || gv < best_gv || (gv == best_gv && n->sid < best_sid) ||
+          (gv == best_gv && n->sid == best_sid &&
+           (n->vruntime < best_vr ||
+            (n->vruntime == best_vr && n->pid < best->pid)))) {
+        best = n;
+        best_gv = gv;
+        best_vr = n->vruntime;
+        best_sid = n->sid;
+      }
+    }
+    n = n->next;
+  } while (n != head);
+  return best;
+}
 void schedule(void) {
   if (!current)
     return;
   uint32_t mycpu = this_cpu()->cpu_id;
   uint64_t flags;
   spin_lock_irqsave(&sched_lock, &flags);
-  struct task *start = current->next, *n = start, *best = 0;
-  do {
-    if (n != current && (n->state == T_READY || n->state == T_RUN)) {
-      if (n->on_cpu == 0 ||
-          (n->pid == 0 && n->on_cpu == mycpu + 1)) {
-        best = n;
-        break;
-      }
-    }
-    n = n->next;
-  } while (n != start);
+  struct task *p = current;
+  struct task *best = sched_pick_locked(mycpu);
+  if (best == p) {
+    p->state = T_RUN;
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return;
+  }
+  if (!best && p->state != T_RUN && p->state != T_READY) {
+    struct task *idle = &idle_tasks[mycpu];
+    if (idle != p)
+      best = idle;
+  }
   if (best) {
 #ifdef CONFIG_VM
     uint64_t c = best->cr3 ? best->cr3 : boot_cr3;
@@ -425,7 +692,7 @@ void schedule(void) {
 #endif
     gdt_set_kernel_stack(best->kstack_top);
     percpu_set_kernel_stack(best->kstack_top);
-    struct task *p = current;
+    best->state = T_RUN;
     best->on_cpu = mycpu + 1;
     if (p->state == T_RUN)
       p->state = T_READY;
@@ -442,8 +709,13 @@ void schedule(void) {
   spin_unlock_irqrestore(&sched_lock, flags);
 }
 void sched_tick(void) {
-  if (current)
-    schedule();
+  if (!current)
+    return;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  sched_charge_locked(current);
+  spin_unlock_irqrestore(&sched_lock, flags);
+  schedule();
 }
 void yield(void) {
   __asm__ volatile("cli");
@@ -493,7 +765,7 @@ static void kill_others_locked(struct task *me, int quiet) {
       if (t->state == T_BLOCKED) {
         t->futex_addr = 0;
         t->sleep_until = 0;
-        t->state = T_READY;
+        sched_wake_locked(t);
       }
     }
     t = t->next;
@@ -504,7 +776,7 @@ static void wake_waiters_locked(struct task *p) {
   struct task *t = p->next;
   do {
     if (t->tgid == p->tgid && t->waiting_child && t->state == T_BLOCKED)
-      t->state = T_READY;
+      sched_wake_locked(t);
     t = t->next;
   } while (t != p->next);
 }
@@ -532,7 +804,7 @@ static void group_post_locked(struct task *any, int sig) {
   __atomic_fetch_or(&pick->sig_pending, bit, __ATOMIC_ACQ_REL);
   if (pick->state == T_BLOCKED) {
     pick->futex_addr = 0;
-    pick->state = T_READY;
+    sched_wake_locked(pick);
   }
 }
 
@@ -674,6 +946,277 @@ int proc_getppid(void) {
   return r;
 }
 
+static struct task *proc_find_leader_locked(int pid) {
+  if (!current || pid <= 0)
+    return 0;
+  struct task *t = current;
+  do {
+    if ((int)t->pid == pid && (int)t->tgid == pid &&
+        t->state != T_DEAD)
+      return t;
+    t = t->next;
+  } while (t != current);
+  return 0;
+}
+static struct task *proc_find_tid_locked(int pid) {
+  if (!current || pid <= 0)
+    return 0;
+  struct task *t = current;
+  do {
+    if ((int)t->pid == pid && t->state != T_DEAD)
+      return t;
+    t = t->next;
+  } while (t != current);
+  return 0;
+}
+int proc_getpgrp(void) {
+  if (!current)
+    return 0;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  int r = current->pgrp;
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return r;
+}
+int proc_getpgid(int pid) {
+  if (!current)
+    return -ESRCH;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  int r = -ESRCH;
+  if (pid == 0) {
+    r = current->pgrp;
+  } else {
+    struct task *t = proc_find_tid_locked(pid);
+    if (t)
+      r = t->pgrp;
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return r;
+}
+int proc_getsid(int pid) {
+  if (!current)
+    return -ESRCH;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  int r = -ESRCH;
+  if (pid == 0) {
+    r = current->sid;
+  } else if (pid > 0) {
+    struct task *t = proc_find_tid_locked(pid);
+    if (t)
+      r = t->sid;
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return r;
+}
+int proc_setpgid(int pid, int pgid) {
+  if (!current)
+    return -ESRCH;
+  if (pgid < 0)
+    return -EINVAL;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  int mytgid = current->tgid;
+  if (pid == 0)
+    pid = mytgid;
+  if (pid < 0) {
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return -ESRCH;
+  }
+  if (pgid == 0)
+    pgid = pid;
+  struct task *target = proc_find_leader_locked(pid);
+  if (!target) {
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return -ESRCH;
+  }
+  if ((int)target->tgid != mytgid) {
+    struct task *me = group_leader_locked(current);
+    if (target->parent != me) {
+      spin_unlock_irqrestore(&sched_lock, flags);
+      return -EPERM;
+    }
+  }
+  if (target->sid != current->sid) {
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return -EPERM;
+  }
+  if (target->sid == (int)target->tgid) {
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return -EPERM;
+  }
+  if (pgid != (int)target->tgid) {
+    int found = 0;
+    struct task *t = current;
+    do {
+      if (t->pid != 0 && t->state != T_DEAD && t->pgrp == pgid &&
+          t->sid == target->sid) {
+        found = 1;
+        break;
+      }
+      t = t->next;
+    } while (t != current);
+    if (!found) {
+      spin_unlock_irqrestore(&sched_lock, flags);
+      return -EPERM;
+    }
+  }
+  int tg = target->tgid;
+  struct task *t = current;
+  do {
+    if ((int)t->tgid == tg)
+      t->pgrp = pgid;
+    t = t->next;
+  } while (t != current);
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return 0;
+}
+int proc_setsid(void) {
+  if (!current)
+    return -EPERM;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  int tgid = current->tgid;
+  if (current->pgrp == tgid) {
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return -EPERM;
+  }
+  sched_group_reset_fresh_locked(tgid);
+  struct task *t = current;
+  do {
+    if ((int)t->tgid == tgid) {
+      t->sid = tgid;
+      t->pgrp = tgid;
+    }
+    t = t->next;
+  } while (t != current);
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return tgid;
+}
+static int proc_prio_match_locked(struct task *t, int which, int who) {
+  if (!t || !current || t->pid == 0 || t->state == T_DEAD)
+    return 0;
+  if (which == PRIO_PROCESS) {
+    int target = who == 0 ? (int)current->pid : who;
+    return (int)t->pid == target;
+  }
+  if (which == PRIO_PGRP) {
+    int target = who == 0 ? current->pgrp : who;
+    return target > 0 && t->pgrp == target;
+  }
+  uint32_t target = who == 0 ? current->uid : (uint32_t)who;
+  return t->uid == target;
+}
+int proc_getpriority(int which, int who) {
+  if (which < PRIO_PROCESS || which > PRIO_USER)
+    return -EINVAL;
+  if (!current)
+    return -ESRCH;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  int found = 0;
+  int best = 0;
+  struct task *t = current;
+  do {
+    if (proc_prio_match_locked(t, which, who)) {
+      if (!found || t->nice < best)
+        best = t->nice;
+      found = 1;
+    }
+    t = t->next;
+  } while (t != current);
+  spin_unlock_irqrestore(&sched_lock, flags);
+  if (!found)
+    return -ESRCH;
+  return 20 - best;
+}
+int proc_setpriority(int which, int who, int prio) {
+  if (which < PRIO_PROCESS || which > PRIO_USER)
+    return -EINVAL;
+  if (!current)
+    return -ESRCH;
+  int nice = sched_clamp_nice(prio);
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  int found = 0;
+  int err = 0;
+  struct task *t = current;
+  do {
+    if (proc_prio_match_locked(t, which, who)) {
+      found = 1;
+      if (current->euid != 0) {
+        if (t->uid != current->euid && t->euid != current->euid) {
+          err = -EPERM;
+          break;
+        }
+        if (nice < t->nice) {
+          err = -EACCES;
+          break;
+        }
+      }
+    }
+    t = t->next;
+  } while (t != current);
+  if (err) {
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return err;
+  }
+  if (!found) {
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return -ESRCH;
+  }
+  t = current;
+  do {
+    if (proc_prio_match_locked(t, which, who))
+      t->nice = nice;
+    t = t->next;
+  } while (t != current);
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return 0;
+}
+int proc_sched_getscheduler(int pid) {
+  if (!current)
+    return -ESRCH;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  int r = -ESRCH;
+  if (pid == 0) {
+    r = current->policy;
+  } else if (pid > 0) {
+    struct task *t = proc_find_tid_locked(pid);
+    if (t)
+      r = t->policy;
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return r;
+}
+int proc_sched_setscheduler(int pid, int policy) {
+  if (!current)
+    return -ESRCH;
+  if (policy != SCHED_NORMAL && policy != SCHED_BATCH)
+    return -EINVAL;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  struct task *t = 0;
+  if (pid == 0)
+    t = proc_find_tid_locked(current->pid);
+  else if (pid > 0)
+    t = proc_find_tid_locked(pid);
+  int r = -ESRCH;
+  if (t) {
+    if (current->euid != 0 && t->uid != current->euid &&
+        t->euid != current->euid) {
+      r = -EPERM;
+    } else {
+      t->policy = policy;
+      r = 0;
+    }
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return r;
+}
+
 static int futex_ts_ticks(uint64_t tsp, int absolute, uint64_t *ticks) {
   if (!tsp) {
     *ticks = 0;
@@ -707,9 +1250,9 @@ int futex_wake_key(uint64_t cr3, uint64_t addr, int n, uint32_t bitset) {
   do {
     if (woken < n && t->state == T_BLOCKED && t->futex_addr == addr &&
         t->futex_cr3 == cr3 && (t->futex_bitset & bitset)) {
-      t->state = T_READY;
       t->futex_addr = 0;
       t->sleep_until = 0;
+      sched_wake_locked(t);
       woken++;
     }
     t = t->next;
@@ -807,9 +1350,9 @@ int futex_op(uint32_t *uaddr, int op, uint32_t val, uint64_t timeout, uint32_t *
     do {
       if (t->state == T_BLOCKED && t->futex_addr == addr && t->futex_cr3 == current->cr3) {
         if (woken < wake_max) {
-          t->state = T_READY;
           t->futex_addr = 0;
           t->sleep_until = 0;
+          sched_wake_locked(t);
           woken++;
         } else if (moved < max_requeue) {
           t->futex_addr = addr2;
@@ -958,7 +1501,7 @@ int proc_tgkill(int tgid, int tid, int sig) {
         __atomic_fetch_or(&t->sig_pending, 1ULL << sig, __ATOMIC_ACQ_REL);
         if (t->state == T_BLOCKED) {
           t->futex_addr = 0;
-          t->state = T_READY;
+          sched_wake_locked(t);
         }
       }
       ret = 0;
@@ -1049,7 +1592,7 @@ static void task_wake_if_blocked(struct task *t) {
   uint64_t flags;
   spin_lock_irqsave(&sched_lock, &flags);
   if (t && t->state == T_BLOCKED)
-    t->state = T_READY;
+    sched_wake_locked(t);
   spin_unlock_irqrestore(&sched_lock, flags);
   sched_kick_idle();
 }
