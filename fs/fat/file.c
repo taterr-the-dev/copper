@@ -39,6 +39,7 @@ int fat_open(void *sbp, const char *path, struct fs_file *f)
 
     f->priv = ff;
     f->size = sz;
+    f->ino = eo ? eo : ((uint64_t)rsec << 1) | 1;
 
     f->mode = d ? 0040755 : 0100755;
     f->uid = 0;

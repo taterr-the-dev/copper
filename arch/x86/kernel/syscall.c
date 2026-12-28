@@ -997,6 +997,11 @@ static int64_t sys_lseekfd(int fd, long o, int w) {
   spin_unlock_irqrestore(fd_lock_of(pid), flags);
   return ret;
 }
+static uint64_t stat_dev(uint32_t major, uint32_t minor) {
+  return ((uint64_t)(minor & 0xff)) | ((uint64_t)major << 8) |
+         ((uint64_t)(minor & ~0xffu) << 12);
+}
+
 static int64_t sys_fstatfd(int fd, void *st) {
   if (!access_ok(st, 144))
     return -EFAULT;
@@ -1030,6 +1035,11 @@ static int64_t sys_fstatfd(int fd, void *st) {
   uint32_t mode = fdtables[pid][fd].f.mode;
   uint64_t sz = fdtables[pid][fd].f.size;
   uint64_t nl = fdtables[pid][fd].f.nlink ? fdtables[pid][fd].f.nlink : 1;
+  uint64_t ino = fdtables[pid][fd].f.ino;
+  uint64_t dev = stat_dev(fdtables[pid][fd].f.dev_major,
+                          fdtables[pid][fd].f.dev_minor);
+  uint64_t rdev = stat_dev(fdtables[pid][fd].f.rdev_major,
+                           fdtables[pid][fd].f.rdev_minor);
   spin_unlock_irqrestore(fd_lock_of(pid), flags);
   if (mode == 0)
     mode = 0100644;
@@ -1038,7 +1048,10 @@ static int64_t sys_fstatfd(int fd, void *st) {
   memset(k_st, 0, 144);
   uint8_t *u = k_st;
 
+  memcpy(u + 0, &dev, 8);
+  memcpy(u + 8, &ino, 8);
   memcpy(u + 24, &mode, 4);
+  memcpy(u + 40, &rdev, 8);
   memcpy(u + 48, &sz, 8);
   uint64_t blksize = 4096;
   memcpy(u + 56, &blksize, 8);
@@ -1216,11 +1229,18 @@ static int64_t stat_path(const char *p, void *st) {
   memset(k_st, 0, 144);
   uint8_t *u = k_st;
 
+  uint64_t dev = stat_dev(f.dev_major, f.dev_minor);
+  memcpy(u + 0, &dev, 8);
+  memcpy(u + 8, &f.ino, 8);
+
   uint32_t mode = f.mode;
   if (mode == 0) {
     mode = (f.size == 0 && f.priv == NULL) ? 0040755 : 0100644;
   }
   memcpy(u + 24, &mode, 4);
+
+  uint64_t rdev = stat_dev(f.rdev_major, f.rdev_minor);
+  memcpy(u + 40, &rdev, 8);
 
   uint64_t sz = f.size;
   if (mode & 0040000)
@@ -1270,7 +1290,9 @@ static int64_t sys_statx(int dfd, const char *path, int flags,
   k_stx.stx_nlink = f.nlink ? f.nlink : 1;
   k_stx.stx_uid = f.uid;
   k_stx.stx_gid = f.gid;
-  k_stx.stx_ino = 0;
+  k_stx.stx_ino = f.ino;
+  k_stx.stx_dev_major = f.dev_major;
+  k_stx.stx_dev_minor = f.dev_minor;
   uint64_t sz = f.size;
   if (f.mode & 0040000) sz = 4096;
   k_stx.stx_size = sz;

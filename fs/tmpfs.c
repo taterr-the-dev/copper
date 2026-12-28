@@ -8,10 +8,12 @@ struct tfile {
   char name[64];
   uint8_t *data;
   size_t size, cap;
+  uint64_t ino;
   int used;
   int is_dir;
 };
 static struct tfile tfs[MAXT];
+static uint64_t next_tmp_ino = 2;
 
 static const char *tname(const char *p) {
   if (strncmp(p, "/tmp/", 5) == 0) return p + 5;
@@ -42,6 +44,7 @@ static int tmp_open(void *sb, const char *path, struct fs_file *f) {
   f->priv = (void *)(uint64_t)i;
   f->size = tfs[i].size;
   f->pos = 0;
+  f->ino = tfs[i].ino;
   f->mode = tfs[i].is_dir ? 040755 : 0100644;
   f->uid = 0;
   f->gid = 0;
@@ -98,6 +101,7 @@ static int tmp_create(void *sb, const char *path) {
   tfs[i].size = 0;
   tfs[i].cap = 0;
   tfs[i].data = 0;
+  tfs[i].ino = next_tmp_ino++;
   strncpy(tfs[i].name, n, sizeof(tfs[i].name) - 1);
   return 0;
 }
@@ -133,6 +137,7 @@ static int tmp_mkdir(void *sb, const char *path, uint32_t mode) {
   tfs[i].size = 0;
   tfs[i].cap = 0;
   tfs[i].data = 0;
+  tfs[i].ino = next_tmp_ino++;
   strncpy(tfs[i].name, n, sizeof(tfs[i].name) - 1);
   return 0;
 }

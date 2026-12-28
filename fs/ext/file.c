@@ -18,6 +18,7 @@ int ext_open(void *sbp, const char *path, struct fs_file *f)
     if (ext_read_inode(s, ino, in))
         return -1;
 
+    f->ino = ino;
     struct ext_priv *p = kmalloc(sizeof(struct ext_priv));
     if (!p)
         return -1;

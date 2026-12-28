@@ -12,6 +12,7 @@ static struct fs_ops *list[8];
 static int cnt;
 static struct mount_point mounts[MAX_MOUNTS];
 static struct mount_point *root_mount = NULL;
+static uint32_t next_dev_minor = 1;
 
 extern struct fs_ops proc_fs, tmp_fs, dev_fs;
 
@@ -132,6 +133,7 @@ int vfs_mount_at(const char *mount_path, struct fs_ops *ops, void *sb) {
   mounts[slot].ops = ops;
   mounts[slot].sb = sb;
   mounts[slot].in_use = 1;
+  mounts[slot].dev_minor = next_dev_minor++;
 
   if (strcmp(mount_path, "/") == 0) {
     root_mount = &mounts[slot];
@@ -202,6 +204,9 @@ int vfs_open(const char *p, struct fs_file *f) {
     f->uid = 0;
     f->gid = 0;
     f->size = 4096;
+    f->dev_major = 2;
+    f->dev_minor = 0;
+    f->ino = 1;
 
     if (strcmp(p, "/tmp") == 0 || strcmp(p, "/tmp/") == 0) {
       return 0;
@@ -216,6 +221,9 @@ int vfs_open(const char *p, struct fs_file *f) {
     f->uid = 0;
     f->gid = 0;
     f->size = 4096;
+    f->dev_major = 3;
+    f->dev_minor = 0;
+    f->ino = 1;
 
     if (strcmp(p, "/proc") == 0 || strcmp(p, "/proc/") == 0) {
       return 0;
@@ -231,6 +239,8 @@ int vfs_open(const char *p, struct fs_file *f) {
   f->ops = mp->ops;
   f->sb = mp->sb;
   f->pos = 0;
+  f->dev_major = 1;
+  f->dev_minor = mp->dev_minor;
 
   if (strcmp(rel_path, "/") == 0 || strcmp(rel_path, "") == 0) {
     f->mode = 0040755;

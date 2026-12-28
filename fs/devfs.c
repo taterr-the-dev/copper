@@ -54,6 +54,7 @@ static int devfs_open(void *sbp, const char *path, struct fs_file *f) {
     if (p[0] == '\0' || strcmp(p, ".") == 0) {
         f->priv = NULL;
         f->size = 0;
+        f->ino = 1;
         f->mode = 0040755;
         f->uid = 0;
         f->gid = 0;
@@ -78,6 +79,7 @@ static int devfs_open(void *sbp, const char *path, struct fs_file *f) {
                     entry->refs = 1;
                     f->priv = entry;
                     f->size = 0;
+                    f->ino = i + 1;
                     f->mode = entry->is_dir ? 0040755 : (entry->dev_type == 1 ? 0020666 : 0100666);
                     f->uid = 0;
                     f->gid = 0;
@@ -98,6 +100,7 @@ static int devfs_open(void *sbp, const char *path, struct fs_file *f) {
             entry->refs = 1;
             f->priv = entry;
             f->size = 0;
+            f->ino = i + 1;
             f->mode = entry->is_dir ? 0040755 : (entry->dev_type == 1 ? 0020666 : 0100666);
             f->uid = 0;
             f->gid = 0;
@@ -111,6 +114,12 @@ static int devfs_open(void *sbp, const char *path, struct fs_file *f) {
     if (bdev) {
         f->priv = bdev;
         f->size = bdev->size;
+        f->ino = 0x1000;
+        for (int i = 0; i < blkdev_count(); i++)
+            if (blkdev_get(i) == bdev) {
+                f->ino += (uint64_t)i;
+                break;
+            }
         f->mode = 0060660;
         f->uid = 0;
         f->gid = 0;

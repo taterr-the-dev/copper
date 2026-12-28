@@ -14,6 +14,9 @@ struct fs_file {
     uint32_t uid;
     uint32_t gid;
     uint32_t nlink;
+    uint64_t ino;
+    uint32_t dev_major;
+    uint32_t dev_minor;
     uint32_t rdev_major;
     uint32_t rdev_minor;
     struct fs_ops *ops;
@@ -53,6 +56,7 @@ struct mount_point {
     struct fs_ops *ops;
     void *sb;
     int in_use;
+    uint32_t dev_minor;
 };
 
 void fs_init(void);

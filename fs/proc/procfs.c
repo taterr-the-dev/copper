@@ -257,11 +257,31 @@ static int parse_path(const char *path, int *pid_out, int *fd_out) {
     return -1;
 }
 
+static uint64_t proc_ino(int type, int pid, int fd) {
+    if (type == 0) return 1;
+    if (type == 3) return 2 + (uint64_t)pid;
+    uint64_t base = (uint64_t)(uint32_t)pid << 32;
+    switch (type) {
+    case 1: return base | 0x100;
+    case 2: return base | 0x200;
+    case 4: return base | 0x10000 | (uint32_t)fd;
+    case 5: return base | 0x301;
+    case 6: return base | 0x302;
+    case 7: return base | 0x303;
+    case 8: return base | 0x304;
+    case 9: return base | 0x305;
+    case 10: return base | 0x306;
+    case 11: return base | 0x307;
+    default: return base | 0xfff;
+    }
+}
+
 static int proc_open(void *sb, const char *path, struct fs_file *f) {
     (void)sb;
     int pid = 0, fd = 0;
     int type = parse_path(path, &pid, &fd);
     if (type < 0) return -ENOENT;
+    f->ino = proc_ino(type, pid, fd);
 
     if (type == 0) {
         f->mode = 0040555;
