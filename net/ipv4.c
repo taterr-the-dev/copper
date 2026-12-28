@@ -25,6 +25,21 @@ DEFINE_SPINLOCK(udp_lock);
 static struct udp_packet *udp_queue_head = NULL;
 static struct udp_packet *udp_queue_tail = NULL;
 
+struct icmp_packet {
+  uint32_t src_ip;
+  uint16_t id;
+  uint8_t ttl;
+  int len;
+  uint8_t data[1500];
+  struct icmp_packet *next;
+  int in_use;
+};
+DEFINE_SPINLOCK(icmp_lock);
+static struct icmp_packet *icmp_queue_head = NULL;
+static struct icmp_packet *icmp_queue_tail = NULL;
+
+int net_send_icmp(uint32_t dst_ip, uint8_t *data, int len);
+
 uint16_t ip_checksum(void *data, int len) {
   uint32_t sum = 0;
   uint8_t *bytes = (uint8_t *)data;
@@ -248,6 +263,54 @@ void netif_rx_packet(uint8_t *pkt, int len) {
       extern void tcp_input(uint8_t *tcp, int len, uint32_t src_ip,
                             uint32_t dst_ip);
       tcp_input(tcp, tcp_len, src_ip, dst_ip);
+    } else if (proto == 1) {
+      uint16_t ip_total_len = (pkt[16] << 8) | pkt[17];
+      if (ip_total_len < ihl + 8 || 14 + ip_total_len > len)
+        return;
+
+      uint8_t *icmp = pkt + 14 + ihl;
+      int icmp_len = ip_total_len - ihl;
+      if (icmp_len > 1500)
+        return;
+      if (icmp[0] == 8 && icmp[1] == 0) {
+        uint8_t reply[1500];
+        memcpy(reply, icmp, icmp_len);
+        reply[0] = 0;
+        reply[1] = 0;
+        net_send_icmp(pkt_src_ip, reply, icmp_len);
+      } else if (icmp[0] == 0 && icmp[1] == 0) {
+        uint16_t id = (icmp[4] << 8) | icmp[5];
+#define MAX_ICMP_PACKETS 8
+        static struct icmp_packet icmp_pool[MAX_ICMP_PACKETS];
+        static int icmp_pool_idx = 0;
+
+        uint64_t iflags;
+        spin_lock_irqsave(&icmp_lock, &iflags);
+        struct icmp_packet *p = NULL;
+        for (int i = 0; i < MAX_ICMP_PACKETS; i++) {
+          int idx = (icmp_pool_idx + i) % MAX_ICMP_PACKETS;
+          if (!icmp_pool[idx].in_use) {
+            p = &icmp_pool[idx];
+            icmp_pool_idx = (idx + 1) % MAX_ICMP_PACKETS;
+            break;
+          }
+        }
+        if (p) {
+          p->in_use = 1;
+          p->src_ip = pkt_src_ip;
+          p->id = id;
+          p->ttl = pkt[22];
+          p->len = icmp_len;
+          memcpy(p->data, icmp, icmp_len);
+          p->next = NULL;
+          if (!icmp_queue_head)
+            icmp_queue_head = p;
+          else
+            icmp_queue_tail->next = p;
+          icmp_queue_tail = p;
+        }
+        spin_unlock_irqrestore(&icmp_lock, iflags);
+      }
     }
   }
 }
@@ -309,6 +372,57 @@ int net_send_udp(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
   return len;
 }
 
+int net_send_icmp(uint32_t dst_ip, uint8_t *data, int len) {
+  uint8_t pkt[1500];
+  if (len < 8 || len > 1466)
+    return -1;
+
+  int total_len = 14 + 20 + len;
+  uint8_t dst_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  extern int arp_resolve(uint32_t ip, uint8_t *out_mac);
+  uint32_t next_hop = dst_ip;
+  if ((dst_ip & my_mask) != (my_ip & my_mask))
+    next_hop = my_gw;
+  if (dst_ip != 0xFFFFFFFF && next_hop != 0)
+    arp_resolve(next_hop, dst_mac);
+  memcpy(pkt, dst_mac, 6);
+  memcpy(pkt + 6, my_mac, 6);
+  pkt[12] = 0x08;
+  pkt[13] = 0x00;
+  pkt[14] = 0x45;
+  pkt[15] = 0x00;
+
+  uint16_t ip_len = 20 + len;
+  pkt[16] = ip_len >> 8;
+  pkt[17] = ip_len & 0xFF;
+  pkt[18] = 0;
+  pkt[19] = 1;
+  pkt[20] = 0x40;
+  pkt[21] = 0x00;
+  pkt[22] = 64;
+  pkt[23] = 1;
+  pkt[24] = 0;
+  pkt[25] = 0;
+
+  *(uint32_t *)(pkt + 26) = my_ip;
+  *(uint32_t *)(pkt + 30) = dst_ip;
+
+  uint16_t csum = ip_checksum(pkt + 14, 20);
+  pkt[24] = csum >> 8;
+  pkt[25] = csum & 0xFF;
+
+  uint8_t *icmp = pkt + 34;
+  memcpy(icmp, data, len);
+  icmp[2] = 0;
+  icmp[3] = 0;
+  csum = ip_checksum(icmp, len);
+  icmp[2] = csum >> 8;
+  icmp[3] = csum & 0xFF;
+
+  netif_tx(pkt, total_len);
+  return len;
+}
+
 struct udp_packet *net_recv_udp(uint16_t port) {
   struct udp_packet *prev = NULL;
   uint64_t flags;
@@ -356,6 +470,55 @@ void net_free_udp(struct udp_packet *p) {
   p->in_use = 0;
   p->next = NULL;
   spin_unlock_irqrestore(&udp_lock, flags);
+}
+
+struct icmp_packet *net_recv_icmp(uint16_t id) {
+  struct icmp_packet *prev = NULL;
+  uint64_t flags;
+  spin_lock_irqsave(&icmp_lock, &flags);
+  struct icmp_packet *curr = icmp_queue_head;
+
+  while (curr) {
+    if (curr->id == id) {
+      if (prev) {
+        prev->next = curr->next;
+      } else {
+        icmp_queue_head = curr->next;
+      }
+      if (!curr->next) {
+        icmp_queue_tail = prev;
+      }
+      break;
+    }
+    prev = curr;
+    curr = curr->next;
+  }
+  spin_unlock_irqrestore(&icmp_lock, flags);
+  return curr;
+}
+
+int net_icmp_pending(uint16_t id) {
+  uint64_t flags;
+  int found = 0;
+  spin_lock_irqsave(&icmp_lock, &flags);
+  for (struct icmp_packet *p = icmp_queue_head; p; p = p->next) {
+    if (p->id == id) {
+      found = 1;
+      break;
+    }
+  }
+  spin_unlock_irqrestore(&icmp_lock, flags);
+  return found;
+}
+
+void net_free_icmp(struct icmp_packet *p) {
+  if (!p)
+    return;
+  uint64_t flags;
+  spin_lock_irqsave(&icmp_lock, &flags);
+  p->in_use = 0;
+  p->next = NULL;
+  spin_unlock_irqrestore(&icmp_lock, flags);
 }
 
 void net_init() {

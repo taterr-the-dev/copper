@@ -69,12 +69,17 @@ extern int64_t sys_socket(int, int, int);
 extern int64_t sys_bind(int, const void *, int);
 extern int64_t sys_sendto(int, const void *, size_t, int, const void *, int);
 extern int64_t sys_recvfrom(int, void *, size_t, int, void *, int *);
+extern int64_t sys_sendmsg(int, const void *, int);
+extern int64_t sys_recvmsg(int, void *, int);
+extern int64_t sys_getsockname(int, void *, int *);
+extern int64_t sys_getsockopt(int, int, int, void *, int *);
 extern int64_t sys_connect(int, const void *, int);
 extern int64_t sys_listen(int, int);
 extern int64_t sys_accept(int, void *, int *);
 extern int64_t sys_tcp_read(int, void *, size_t);
 extern int64_t sys_tcp_write(int, const void *, size_t);
 extern int net_udp_pending(uint16_t port);
+extern int net_icmp_pending(uint16_t id);
 extern int tcp_get_pcb(int fd);
 extern int tcp_readable(int pcb_idx);
 extern int tcp_writable(int pcb_idx);
@@ -2825,6 +2830,8 @@ static int fd_readable(int fd) {
 #ifdef CONFIG_NET
   if (strncmp(path, "/net/udp/", 9) == 0)
     return net_udp_pending((uint16_t)fd_net_port(path, "/net/udp/"));
+  if (strncmp(path, "/net/icmp/", 10) == 0)
+    return net_icmp_pending((uint16_t)fd_net_port(path, "/net/icmp/"));
   if (strncmp(path, "/net/tcp/", 9) == 0) {
     int pcb = tcp_get_pcb(fd);
     if (pcb < 0)
@@ -2865,6 +2872,8 @@ static int fd_writable(int fd) {
   }
 #ifdef CONFIG_NET
   if (strncmp(path, "/net/udp/", 9) == 0)
+    return 1;
+  if (strncmp(path, "/net/icmp/", 10) == 0)
     return 1;
   if (strncmp(path, "/net/tcp/", 9) == 0) {
     int pcb = tcp_get_pcb(fd);
@@ -3516,15 +3525,24 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
   case 45:
     return sys_recvfrom((int)r->rdi, (void *)r->rsi, (size_t)r->rdx,
                         (int)r->r10, (void *)r->r8, (int *)r->r9);
+  case 46:
+    return sys_sendmsg((int)r->rdi, (const void *)r->rsi, (int)r->rdx);
+  case 47:
+    return sys_recvmsg((int)r->rdi, (void *)r->rsi, (int)r->rdx);
   case 48:
     return sys_faccessat((int)r->rdi, (const char *)r->rsi, (int)r->rdx, (int)r->r10);
   case 49:
     return sys_bind((int)r->rdi, (const void *)r->rsi, (int)r->rdx);
   case 50:
     return sys_listen((int)r->rdi, (int)r->rsi);
+  case 51:
+    return sys_getsockname((int)r->rdi, (void *)r->rsi, (int *)r->rdx);
   case 54:
     return sys_setsockopt((int)r->rdi, (int)r->rsi, (int)r->rdx,
                           (const void *)r->r10, (int)r->r8);
+  case 55:
+    return sys_getsockopt((int)r->rdi, (int)r->rsi, (int)r->rdx,
+                          (void *)r->r10, (int *)r->r8);
   case 288:
     return sys_accept((int)r->rdi, (void *)r->rsi, (int *)r->rdx);
   case 59: {
@@ -3625,6 +3643,9 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_getpgid((int)r->rdi);
   case 124:
     return sys_getsid((int)r->rdi);
+  case 125:
+  case 126:
+    return 0;
   case 131:
     return sys_sigaltstack((const void *)r->rdi, (void *)r->rsi);
   case 158:
