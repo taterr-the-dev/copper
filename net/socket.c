@@ -411,6 +411,8 @@ int64_t sys_tcp_read(int fd, void *buf, size_t len) {
 int64_t sys_tcp_write(int fd, const void *buf, size_t len) {
   if (fd < 0 || fd >= 64)
     return -EBADF;
+  if (len > 0x7FFFFFFFUL)
+    return -EINVAL;
   int tgid = current ? current->tgid : 0;
   struct fdent *fdt = fdtable_of();
   uint64_t fl;

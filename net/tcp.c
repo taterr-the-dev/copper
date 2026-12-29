@@ -24,6 +24,7 @@ struct tcp_pcb {
   int listen_pcb;
 };
 #define MAX_TCP 8
+#define TCP_MSS 1460
 static struct tcp_pcb tcps[MAX_TCP];
 static spinlock_t tcp_lock = SPINLOCK_INIT;
 static uint16_t ephemeral_port = 49152;
@@ -57,11 +58,13 @@ static uint16_t tcp_checksum(uint32_t src, uint32_t dst, uint8_t *tcp, int len) 
   return ~sum;
 }
 
-static void send_tcp(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
-                     uint32_t seq, uint32_t ack, uint8_t flags, uint8_t *data,
-                     int len, uint16_t window, uint8_t *opts, int opts_len,
-                     int resolve) {
-  uint8_t pkt[1500];
+static int send_tcp(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
+                    uint32_t seq, uint32_t ack, uint8_t flags, uint8_t *data,
+                    int len, uint16_t window, uint8_t *opts, int opts_len,
+                    int resolve) {
+  if (len < 0 || opts_len < 0 || opts_len > 40 || len > TCP_MSS - opts_len)
+    return -1;
+  uint8_t pkt[14 + 20 + 20 + TCP_MSS];
   int tcp_hdr_len = 20 + opts_len;
   int tcp_len = tcp_hdr_len + len;
   int total_len = 14 + 20 + tcp_len;
@@ -144,6 +147,7 @@ static void send_tcp(uint32_t dst_ip, uint16_t src_port, uint16_t dst_port,
   }
 
   netif_tx(pkt, total_len);
+  return 0;
 }
 
 static void tcp_input_inner(uint8_t *tcp, int len, uint32_t src_ip,
@@ -384,28 +388,43 @@ int tcp_read(int pcb_idx, void *buf, int len) {
 }
 
 int tcp_write(int pcb_idx, void *buf, int len) {
-  if (pcb_idx < 0 || pcb_idx >= MAX_TCP)
+  if (pcb_idx < 0 || pcb_idx >= MAX_TCP || len < 0)
     return -1;
-  uint64_t flags;
-  spin_lock_irqsave(&tcp_lock, &flags);
-  if (tcps[pcb_idx].state != 3) {
+  if (len == 0)
+    return 0;
+  if (!buf)
+    return -1;
+
+  uint8_t *data = (uint8_t *)buf;
+  int sent = 0;
+  while (sent < len) {
+    uint64_t flags;
+    spin_lock_irqsave(&tcp_lock, &flags);
+    if (tcps[pcb_idx].state != 3) {
+      spin_unlock_irqrestore(&tcp_lock, flags);
+      return sent > 0 ? sent : -1;
+    }
+    uint32_t rip = tcps[pcb_idx].remote_ip;
+    uint16_t lp = tcps[pcb_idx].local_port;
+    uint16_t rp = tcps[pcb_idx].remote_port;
+    uint32_t seq = tcps[pcb_idx].seq;
+    uint32_t ack = tcps[pcb_idx].ack;
+    uint16_t win = sizeof(tcps[pcb_idx].rx_buf) - tcps[pcb_idx].rx_len;
     spin_unlock_irqrestore(&tcp_lock, flags);
-    return -1;
+
+    int chunk = len - sent;
+    if (chunk > TCP_MSS)
+      chunk = TCP_MSS;
+    if (send_tcp(rip, lp, rp, seq, ack, 0x18, data + sent, chunk, win, NULL, 0,
+                 1) < 0)
+      return sent > 0 ? sent : -1;
+
+    spin_lock_irqsave(&tcp_lock, &flags);
+    tcps[pcb_idx].seq += chunk;
+    spin_unlock_irqrestore(&tcp_lock, flags);
+    sent += chunk;
   }
-  uint32_t rip = tcps[pcb_idx].remote_ip;
-  uint16_t lp = tcps[pcb_idx].local_port;
-  uint16_t rp = tcps[pcb_idx].remote_port;
-  uint32_t seq = tcps[pcb_idx].seq;
-  uint32_t ack = tcps[pcb_idx].ack;
-  uint16_t win = sizeof(tcps[pcb_idx].rx_buf) - tcps[pcb_idx].rx_len;
-  spin_unlock_irqrestore(&tcp_lock, flags);
-
-  send_tcp(rip, lp, rp, seq, ack, 0x18, buf, len, win, NULL, 0, 1);
-
-  spin_lock_irqsave(&tcp_lock, &flags);
-  tcps[pcb_idx].seq += len;
-  spin_unlock_irqrestore(&tcp_lock, flags);
-  return len;
+  return sent;
 }
 
 void tcp_close(int pcb_idx) {
