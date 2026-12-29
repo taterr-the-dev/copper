@@ -23,6 +23,7 @@ CFILES += arch/x86/kernel/syscall.c \
           arch/x86/kernel/smp.c \
           arch/x86/kernel/tlb.c \
           arch/x86/kernel/arch.c \
+          arch/x86/kernel/rtc.c \
           arch/x86/kernel/spinlock.c
 
 ifeq ($(CONFIG_LAPIC),y)

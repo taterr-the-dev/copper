@@ -15,6 +15,7 @@
 #endif
 #include <kernel/acpi.h>
 #include <kernel/fd.h>
+#include <kernel/time.h>
 struct fdent fdtables[MAX_PROCS][MAXFD];
 static spinlock_t fd_locks[MAX_PROCS] __attribute__((aligned(64)));
 static int fd_locks_ready;
@@ -1775,23 +1776,60 @@ static uint64_t now_ns(void) {
 #endif
 }
 
+static uint64_t realtime_offset_ns;
+static int realtime_ready;
+
+void clock_init(void) {
+  uint64_t unix_sec = rtc_read_unix();
+  uint64_t mono_ns = now_ns();
+  if (unix_sec && unix_sec <= 18446744073ULL &&
+      unix_sec * 1000000000ULL >= mono_ns) {
+    realtime_offset_ns = unix_sec * 1000000000ULL - mono_ns;
+    realtime_ready = 1;
+  } else {
+    realtime_offset_ns = 0;
+    realtime_ready = 0;
+  }
+}
+
+static uint64_t realtime_ns(void) {
+  if (!realtime_ready)
+    clock_init();
+  return realtime_offset_ns + now_ns();
+}
+
 static int64_t sys_gettimeofday(struct timeval *tv, void *tz) {
   (void)tz;
   if (tv) {
     if (!access_ok(tv, sizeof(struct timeval)))
       return -EFAULT;
-    uint64_t ns = now_ns();
+    uint64_t ns = realtime_ns();
     tv->tv_sec = ns / 1000000000ULL;
     tv->tv_usec = (ns % 1000000000ULL) / 1000ULL;
   }
   return 0;
 }
 static int64_t sys_clock_gettime(int c, struct timespec *ts) {
-  (void)c;
   if (ts) {
     if (!access_ok(ts, sizeof(struct timespec)))
       return -EFAULT;
-    uint64_t ns = now_ns();
+  }
+  uint64_t ns;
+  switch (c) {
+  case CLOCK_REALTIME:
+  case CLOCK_REALTIME_COARSE:
+    ns = realtime_ns();
+    break;
+  case CLOCK_MONOTONIC:
+  case CLOCK_MONOTONIC_RAW:
+  case CLOCK_MONOTONIC_COARSE:
+  case CLOCK_BOOTTIME:
+    ns = now_ns();
+    break;
+  default:
+    return -EINVAL;
+  }
+  if (ts) {
     ts->tv_sec = ns / 1000000000ULL;
     ts->tv_nsec = ns % 1000000000ULL;
   }
