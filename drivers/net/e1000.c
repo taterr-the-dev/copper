@@ -8,6 +8,7 @@
 #include <kernel/vm.h>
 #include <kernel/arch.h>
 #include <kernel/pci.h>
+#include <kernel/spinlock.h>
 
 #ifdef CONFIG_NET_E1000
 
@@ -51,6 +52,8 @@ static uint32_t tx_ring_phys;
 
 static uint16_t tx_idx = 0;
 static uint16_t rx_idx = 0;
+static int rx_drop = 0;
+DEFINE_SPINLOCK(rx_lock);
 
 static uint32_t e1000_reg_read(uint32_t reg) {
   return *(volatile uint32_t *)(mmio_base + reg);
@@ -59,32 +62,41 @@ static void e1000_reg_write(uint32_t reg, uint32_t val) {
   *(volatile uint32_t *)(mmio_base + reg) = val;
 }
 
+static void e1000_rx_process(void) {
+  while (rx_ring[rx_idx].status & 0x01) {
+    uint16_t status = rx_ring[rx_idx].status;
+    uint16_t len = rx_ring[rx_idx].length;
+    uint8_t *buf = rx_buffers[rx_idx];
+    int deliver = 0;
+
+    if (!(status & 0x02)) {
+      rx_drop = 1;
+    } else {
+      deliver = !rx_drop && len > 0 && len <= 2048;
+      rx_drop = 0;
+    }
+
+    if (deliver)
+      netif_rx_packet(buf, len);
+
+    rx_ring[rx_idx].status = 0;
+    rx_idx = (rx_idx + 1) % NUM_RX_DESC;
+  }
+
+  uint16_t last_cleaned = (rx_idx == 0) ? NUM_RX_DESC - 1 : rx_idx - 1;
+  e1000_reg_write(0x02818, last_cleaned);
+}
+
 static void e1000_irq() {
   uint32_t status = e1000_reg_read(0x00C0);
   if (!status)
     return;
 
   if (status & (0x80000 | 0x80)) {
-    while (rx_ring[rx_idx].status & 0x01) {
-      uint16_t len = rx_ring[rx_idx].length;
-      if (len == 0 || len > 4096) {
-        rx_ring[rx_idx].status = 0;
-        rx_idx = (rx_idx + 1) % NUM_RX_DESC;
-        continue;
-      }
-      if (len > 2000) {
-        rx_ring[rx_idx].status = 0;
-        rx_idx = (rx_idx + 1) % NUM_RX_DESC;
-        continue;
-      }
-
-      netif_rx_packet(rx_buffers[rx_idx], len);
-      rx_ring[rx_idx].status = 0;
-      rx_idx = (rx_idx + 1) % NUM_RX_DESC;
-    }
-
-    uint16_t last_cleaned = (rx_idx == 0) ? NUM_RX_DESC - 1 : rx_idx - 1;
-    e1000_reg_write(0x02818, last_cleaned);
+    uint64_t flags;
+    spin_lock_irqsave(&rx_lock, &flags);
+    e1000_rx_process();
+    spin_unlock_irqrestore(&rx_lock, flags);
   }
 }
 
@@ -141,6 +153,7 @@ void e1000_init() {
           rx_ring[i].addr = buf_p;
           rx_ring[i].status = 0;
         }
+        rx_drop = 0;
 
         for (int i = 0; i < NUM_TX_DESC; i++) {
           uint64_t buf_p = pmm_alloc();
@@ -154,7 +167,7 @@ void e1000_init() {
         e1000_reg_write(0x02808, NUM_RX_DESC * 16);
         e1000_reg_write(0x02810, 0);
         e1000_reg_write(0x02818, NUM_RX_DESC - 1);
-        e1000_reg_write(0x00100, 0x04038002);
+        e1000_reg_write(0x00100, 0x04008002);
 
         e1000_reg_write(0x03800, tx_ring_phys);
         e1000_reg_write(0x03804, 0);
@@ -225,21 +238,12 @@ void e1000_tx(uint8_t *pkt, int len) {
 }
 
 void e1000_poll_rx(void) {
-  while (rx_ring[rx_idx].status & 0x01) {
-    uint16_t len = rx_ring[rx_idx].length;
-    if (len == 0 || len > 4096) {
-      rx_ring[rx_idx].status = 0;
-      rx_idx = (rx_idx + 1) % NUM_RX_DESC;
-      continue;
-    }
-    if (len > 0 && len <= 2000) {
-      netif_rx_packet(rx_buffers[rx_idx], len);
-    }
-    rx_ring[rx_idx].status = 0;
-    rx_idx = (rx_idx + 1) % NUM_RX_DESC;
+  uint64_t flags = irq_save();
+  if (spin_trylock(&rx_lock)) {
+    e1000_rx_process();
+    spin_unlock(&rx_lock);
   }
-  uint16_t last_cleaned = (rx_idx == 0) ? NUM_RX_DESC - 1 : rx_idx - 1;
-  e1000_reg_write(0x02818, last_cleaned);
+  irq_restore(flags);
 }
 
 int e1000_is_active() { return e1000_active; }

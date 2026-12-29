@@ -191,6 +191,10 @@ void netif_rx_packet(uint8_t *pkt, int len) {
     if (ihl < 20 || 14 + ihl > len)
       return;
 
+    uint16_t ip_total_len = (pkt[16] << 8) | pkt[17];
+    if (ip_total_len < ihl || 14 + ip_total_len > len)
+      return;
+
     uint8_t proto = pkt[23];
     uint32_t dst_ip = *(uint32_t *)(pkt + 30);
     if (dst_ip != my_ip)
@@ -203,12 +207,16 @@ void netif_rx_packet(uint8_t *pkt, int len) {
     arp_learn(pkt_next_hop, pkt + 6);
 
     if (proto == 17) {
+      if (ip_total_len < ihl + 8)
+        return;
+
       uint8_t *udp = pkt + 14 + ihl;
       uint16_t src_port = (udp[0] << 8) | udp[1];
       uint16_t dst_port = (udp[2] << 8) | udp[3];
       uint16_t udp_len = (udp[4] << 8) | udp[5];
 
-      if (udp_len < 8 || udp_len > 1508) {
+      if (udp_len < 8 || udp_len > 1508 ||
+          udp_len > ip_total_len - ihl) {
         return;
       }
 
@@ -250,8 +258,6 @@ void netif_rx_packet(uint8_t *pkt, int len) {
       spin_unlock_irqrestore(&udp_lock, uflags);
 
     } else if (proto == 6) {
-      uint16_t ip_total_len = (pkt[16] << 8) | pkt[17];
-
       if (ip_total_len < ihl + 20 || ip_total_len > 4096) {
         return;
       }
@@ -264,8 +270,7 @@ void netif_rx_packet(uint8_t *pkt, int len) {
                             uint32_t dst_ip);
       tcp_input(tcp, tcp_len, src_ip, dst_ip);
     } else if (proto == 1) {
-      uint16_t ip_total_len = (pkt[16] << 8) | pkt[17];
-      if (ip_total_len < ihl + 8 || 14 + ip_total_len > len)
+      if (ip_total_len < ihl + 8)
         return;
 
       uint8_t *icmp = pkt + 14 + ihl;
