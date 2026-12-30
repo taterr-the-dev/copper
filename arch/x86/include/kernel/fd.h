@@ -9,12 +9,15 @@
 #define O_NONBLOCK 0x800
 #define O_CLOEXEC  02000000
 
+struct flock_state;
+
 struct fdent {
   int used;
   struct fs_file f;
   char path[128];
   int dir_idx;
   int flags;
+  struct flock_state *flock;
 };
 
 extern struct fdent fdtables[MAX_PROCS][MAXFD];

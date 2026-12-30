@@ -464,6 +464,250 @@ static int fd_alloc_locked(void) {
   return -EMFILE;
 }
 
+#define LOCK_SH 1
+#define LOCK_EX 2
+#define LOCK_NB 4
+#define LOCK_UN 8
+
+struct flock_state {
+  int refs;
+  int type;
+  uint8_t kind;
+  void *ops;
+  void *sb;
+  void *priv;
+  uint64_t ino;
+  uint32_t dev_major;
+  uint32_t dev_minor;
+  struct flock_state *next;
+};
+
+static spinlock_t flock_lock = SPINLOCK_INIT;
+static struct flock_state *flock_states;
+
+static void flock_key_init(struct flock_state *st, struct fdent *e) {
+  struct fs_file *f = &e->f;
+  st->kind = 0;
+  st->ops = f->ops;
+  st->sb = f->sb;
+  st->priv = f->priv;
+  st->ino = f->ino;
+  st->dev_major = f->dev_major;
+  st->dev_minor = f->dev_minor;
+  if ((strcmp(e->path, "/pipe/read") == 0 ||
+       strcmp(e->path, "/pipe/write") == 0) &&
+      f->priv) {
+    st->kind = 1;
+  } else if (f->ops &&
+             (f->sb || f->ino || f->dev_major || f->dev_minor)) {
+    st->kind = 2;
+  }
+}
+
+static int flock_same_file(const struct flock_state *a,
+                           const struct flock_state *b) {
+  if (a->kind == 0 || a->kind != b->kind)
+    return 0;
+  if (a->kind == 1)
+    return a->priv == b->priv;
+  return a->ops == b->ops && a->sb == b->sb && a->ino == b->ino &&
+         a->dev_major == b->dev_major && a->dev_minor == b->dev_minor;
+}
+
+static int flock_wake_waiters_locked(void) {
+  int woken = 0;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  struct task *head = sched_task_head();
+  struct task *t = head->next;
+  while (t != head) {
+    if (t->state == T_BLOCKED && t->flock_waiting) {
+      t->flock_waiting = 0;
+      sched_wake_locked(t);
+      woken++;
+    }
+    t = t->next;
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return woken;
+}
+
+static void flock_get_ref(struct flock_state *st) {
+  if (!st)
+    return;
+  uint64_t flags;
+  spin_lock_irqsave(&flock_lock, &flags);
+  st->refs++;
+  spin_unlock_irqrestore(&flock_lock, flags);
+}
+
+static void flock_put_state(struct flock_state *st) {
+  if (!st)
+    return;
+  int free_it = 0;
+  int woken = 0;
+  uint64_t flags;
+  spin_lock_irqsave(&flock_lock, &flags);
+  if (st->refs > 0)
+    st->refs--;
+  if (st->refs == 0) {
+    struct flock_state **pp = &flock_states;
+    while (*pp && *pp != st)
+      pp = &(*pp)->next;
+    if (*pp == st)
+      *pp = st->next;
+    st->type = 0;
+    st->next = NULL;
+    free_it = 1;
+    woken = flock_wake_waiters_locked();
+  }
+  spin_unlock_irqrestore(&flock_lock, flags);
+  if (woken)
+    sched_kick_idle();
+  if (free_it)
+    kfree(st);
+}
+
+static void flock_release_entry(struct fdent *e) {
+  struct flock_state *st = e->flock;
+  if (!st)
+    return;
+  e->flock = NULL;
+  flock_put_state(st);
+}
+
+static int64_t sys_flock(int fd, int op) {
+  if (fd < 0 || fd >= MAXFD)
+    return -EBADF;
+  if (op & ~(LOCK_SH | LOCK_EX | LOCK_UN | LOCK_NB))
+    return -EINVAL;
+  int nb = (op & LOCK_NB) != 0;
+  int base = op & ~LOCK_NB;
+  if (base != LOCK_SH && base != LOCK_EX && base != LOCK_UN)
+    return -EINVAL;
+
+  struct flock_state *cand = NULL;
+  if (base != LOCK_UN) {
+    cand = kmalloc(sizeof *cand);
+    if (!cand)
+      return -ENOMEM;
+    memset(cand, 0, sizeof *cand);
+  }
+
+  int pid = fd_tgid();
+  struct flock_state *st = NULL;
+  uint64_t fflags;
+  uint64_t fl;
+  spin_lock_irqsave(fd_lock_of(pid), &fflags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), fflags);
+    kfree(cand);
+    return -EBADF;
+  }
+  struct fdent *e = &fdtables[pid][fd];
+  spin_lock_irqsave(&flock_lock, &fl);
+  st = e->flock;
+  if (!st) {
+    if (base == LOCK_UN) {
+      spin_unlock_irqrestore(&flock_lock, fl);
+      spin_unlock_irqrestore(fd_lock_of(pid), fflags);
+      kfree(cand);
+      return 0;
+    }
+    st = cand;
+    cand = NULL;
+    st->refs = 1;
+    flock_key_init(st, e);
+    st->next = flock_states;
+    flock_states = st;
+    e->flock = st;
+  }
+  st->refs++;
+  spin_unlock_irqrestore(&flock_lock, fl);
+  spin_unlock_irqrestore(fd_lock_of(pid), fflags);
+  kfree(cand);
+
+  int64_t ret = 0;
+  for (;;) {
+    int need_wake = 0;
+    int woken = 0;
+    spin_lock_irqsave(&flock_lock, &fl);
+    if (base == LOCK_UN) {
+      if (st->type != 0) {
+        st->type = 0;
+        need_wake = 1;
+      }
+      if (need_wake)
+        woken = flock_wake_waiters_locked();
+      spin_unlock_irqrestore(&flock_lock, fl);
+      if (woken)
+        sched_kick_idle();
+      ret = 0;
+      break;
+    }
+    if (st->type == base) {
+      spin_unlock_irqrestore(&flock_lock, fl);
+      ret = 0;
+      break;
+    }
+    int conflict = 0;
+    struct flock_state *o = flock_states;
+    while (o) {
+      if (o != st && o->type != 0 && flock_same_file(o, st) &&
+          (o->type == LOCK_EX || base == LOCK_EX)) {
+        conflict = 1;
+        break;
+      }
+      o = o->next;
+    }
+    if (!conflict) {
+      st->type = base;
+      woken = flock_wake_waiters_locked();
+      spin_unlock_irqrestore(&flock_lock, fl);
+      if (woken)
+        sched_kick_idle();
+      ret = 0;
+      break;
+    }
+    if (st->type != 0 && st->type != base) {
+      st->type = 0;
+      need_wake = 1;
+    }
+    if (need_wake)
+      woken = flock_wake_waiters_locked();
+    if (nb) {
+      spin_unlock_irqrestore(&flock_lock, fl);
+      if (woken)
+        sched_kick_idle();
+      ret = -EAGAIN;
+      break;
+    }
+    uint64_t sflags;
+    spin_lock_irqsave(&sched_lock, &sflags);
+    if (signal_interrupt()) {
+      spin_unlock_irqrestore(&sched_lock, sflags);
+      spin_unlock_irqrestore(&flock_lock, fl);
+      if (woken)
+        sched_kick_idle();
+      ret = -EINTR;
+      break;
+    }
+    current->flock_waiting = 1;
+    current->state = T_BLOCKED;
+    spin_unlock(&sched_lock);
+    spin_unlock(&flock_lock);
+    if (woken)
+      sched_kick_idle();
+    schedule();
+    irq_restore(fl);
+    spin_lock_irqsave(&sched_lock, &sflags);
+    current->flock_waiting = 0;
+    spin_unlock_irqrestore(&sched_lock, sflags);
+  }
+  flock_put_state(st);
+  return ret;
+}
+
 static void epoll_forget_fd(int tgid, int fd);
 static void epoll_release(int tgid, int fd);
 
@@ -882,6 +1126,7 @@ void cleanup_process_fds(int pid) {
     memset(&fdtables[pid][i], 0, sizeof(struct fdent));
     spin_unlock_irqrestore(fd_lock_of(pid), flags);
 
+    flock_release_entry(&e);
     if (strcmp(e.path, "/epoll") == 0)
       epoll_release(pid, i);
     else
@@ -907,6 +1152,7 @@ void cleanup_process_fds(int pid) {
 }
 
 static void fd_close_entry(int tgid, int fd, struct fdent *e) {
+  flock_release_entry(e);
   if (strcmp(e->path, "/pipe/read") == 0 ||
       strcmp(e->path, "/pipe/write") == 0) {
     struct pipe_buf *pb = e->f.priv;
@@ -1088,6 +1334,8 @@ static inline void inc_priv_refs(struct fs_file *f) {
 
 static void fd_inc_refs(struct fdent *e) {
   inc_priv_refs(&e->f);
+  if (e->flock)
+    flock_get_ref(e->flock);
   if (strcmp(e->path, "/pipe/read") == 0) {
     struct pipe_buf *pb = e->f.priv;
     if (pb)
@@ -3623,6 +3871,8 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_uname((struct utsname *)r->rdi);
   case 72:
     return sys_fcntl((int)r->rdi, (int)r->rsi, r->rdx);
+  case 73:
+    return sys_flock((int)r->rdi, (int)r->rsi);
   case 79:
     return sys_getcwd((char *)r->rdi, r->rsi);
   case 80:

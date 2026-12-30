@@ -68,6 +68,7 @@ struct task {
     uint64_t child_stime_ticks;
     uint8_t kill_quiet;
     uint8_t waiting_child;
+    uint8_t flock_waiting;
     uint32_t uid;
     uint32_t gid;
     uint32_t euid;
