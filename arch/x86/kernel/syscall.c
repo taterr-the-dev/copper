@@ -62,7 +62,13 @@ int console_tty_write(struct tty *t, const char *b, size_t l) {
 #define F_SETFD         2
 #define F_GETFL         3
 #define F_SETFL         4
+#define F_GETLK         5
+#define F_SETLK         6
+#define F_SETLKW        7
 #define F_DUPFD_CLOEXEC 1030
+#define F_RDLCK         0
+#define F_WRLCK         1
+#define F_UNLCK         2
 
 #ifdef CONFIG_NET
 extern int64_t sys_setsockopt(int, int, int, const void *, int);
@@ -454,15 +460,19 @@ const char *proc_get_fd_path(int fd) {
     return NULL;
   return ft[fd].path;
 }
-static int fd_alloc_locked(void) {
+static int fd_alloc_from_locked(int minfd) {
   struct fdent *ft = fdtable_of();
-  for (int i = 3; i < MAXFD; i++)
+  if (minfd < 3)
+    minfd = 3;
+  for (int i = minfd; i < MAXFD; i++)
     if (!ft[i].used) {
       ft[i].used = 1;
       return i;
     }
   return -EMFILE;
 }
+
+static int fd_alloc_locked(void) { return fd_alloc_from_locked(3); }
 
 #define LOCK_SH 1
 #define LOCK_EX 2
@@ -706,6 +716,420 @@ static int64_t sys_flock(int fd, int op) {
   }
   flock_put_state(st);
   return ret;
+}
+
+struct kflock {
+  int16_t l_type;
+  int16_t l_whence;
+  int64_t l_start;
+  int64_t l_len;
+  int32_t l_pid;
+  int32_t pad;
+};
+
+#define FCNTL_MAX_LOCKS 256
+
+struct fcntl_key {
+  uint8_t kind;
+  void *ops;
+  void *sb;
+  void *priv;
+  uint64_t ino;
+  uint32_t dev_major;
+  uint32_t dev_minor;
+};
+
+struct fcntl_lock {
+  uint8_t used;
+  uint8_t type;
+  int32_t owner;
+  uint64_t start;
+  uint64_t end;
+  struct fcntl_key key;
+};
+
+struct fcntl_fdinfo {
+  int flags;
+  uint64_t pos;
+  uint64_t size;
+  struct fcntl_key key;
+};
+
+static struct fcntl_lock fcntl_locks[FCNTL_MAX_LOCKS];
+static spinlock_t fcntl_lock = SPINLOCK_INIT;
+
+static void fcntl_key_init(struct fcntl_key *k, struct fdent *e) {
+  struct fs_file *f = &e->f;
+  memset(k, 0, sizeof(*k));
+  k->ops = f->ops;
+  k->sb = f->sb;
+  k->priv = f->priv;
+  k->ino = f->ino;
+  k->dev_major = f->dev_major;
+  k->dev_minor = f->dev_minor;
+  if ((strcmp(e->path, "/pipe/read") == 0 ||
+       strcmp(e->path, "/pipe/write") == 0) &&
+      f->priv) {
+    k->kind = 1;
+  } else if (f->ops &&
+             (f->sb || f->ino || f->dev_major || f->dev_minor)) {
+    k->kind = 2;
+  }
+}
+
+static int fcntl_key_equal(const struct fcntl_key *a,
+                           const struct fcntl_key *b) {
+  if (a->kind == 0 || a->kind != b->kind)
+    return 0;
+  if (a->kind == 1)
+    return a->priv == b->priv;
+  return a->ops == b->ops && a->sb == b->sb && a->ino == b->ino &&
+         a->dev_major == b->dev_major && a->dev_minor == b->dev_minor;
+}
+
+static int fcntl_wake_waiters_locked(void) {
+  int woken = 0;
+  uint64_t flags;
+  spin_lock_irqsave(&sched_lock, &flags);
+  struct task *head = sched_task_head();
+  struct task *t = head->next;
+  while (t != head) {
+    if (t->state == T_BLOCKED && t->fcntl_waiting) {
+      t->fcntl_waiting = 0;
+      sched_wake_locked(t);
+      woken++;
+    }
+    t = t->next;
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return woken;
+}
+
+static int fcntl_range(const struct kflock *fl, uint64_t base, uint64_t size,
+                       uint64_t *start_out, uint64_t *end_out) {
+  int64_t b;
+  if (fl->l_whence == 0) {
+    b = 0;
+  } else if (fl->l_whence == 1) {
+    if (base > (uint64_t)INT64_MAX)
+      return -EOVERFLOW;
+    b = (int64_t)base;
+  } else if (fl->l_whence == 2) {
+    if (size > (uint64_t)INT64_MAX)
+      return -EOVERFLOW;
+    b = (int64_t)size;
+  } else {
+    return -EINVAL;
+  }
+  if (fl->l_start > 0 && b > INT64_MAX - fl->l_start)
+    return -EOVERFLOW;
+  if (fl->l_start < 0 && b < INT64_MIN - fl->l_start)
+    return -EOVERFLOW;
+  int64_t st = b + fl->l_start;
+  if (st < 0 || fl->l_len < 0)
+    return -EINVAL;
+  uint64_t start = (uint64_t)st;
+  uint64_t end;
+  if (fl->l_len == 0) {
+    end = UINT64_MAX;
+  } else {
+    uint64_t len = (uint64_t)fl->l_len;
+    if (start > UINT64_MAX - len)
+      end = UINT64_MAX;
+    else
+      end = start + len;
+  }
+  *start_out = start;
+  *end_out = end;
+  return 0;
+}
+
+static int fcntl_check_access(int flags, int type) {
+  if (type == F_RDLCK && (flags & 3) == 1)
+    return -EBADF;
+  if (type == F_WRLCK && (flags & 3) == 0)
+    return -EBADF;
+  return 0;
+}
+
+static struct fcntl_lock *fcntl_find_conflict(int owner,
+                                              const struct fcntl_key *key,
+                                              uint64_t start, uint64_t end,
+                                              int type) {
+  for (int i = 0; i < FCNTL_MAX_LOCKS; i++) {
+    struct fcntl_lock *l = &fcntl_locks[i];
+    if (!l->used || l->owner == owner || !fcntl_key_equal(&l->key, key))
+      continue;
+    if (start < l->end && l->start < end &&
+        (l->type == F_WRLCK || type == F_WRLCK))
+      return l;
+  }
+  return NULL;
+}
+
+static int fcntl_apply_locked(int owner, const struct fcntl_key *key,
+                              int type, uint64_t start, uint64_t end,
+                              int *changed) {
+  *changed = 0;
+  int free_slots = 0;
+  int freed = 0;
+  int split = 0;
+  int covered = 0;
+  for (int i = 0; i < FCNTL_MAX_LOCKS; i++) {
+    struct fcntl_lock *l = &fcntl_locks[i];
+    if (!l->used) {
+      free_slots++;
+      continue;
+    }
+    if (l->owner != owner || !fcntl_key_equal(&l->key, key))
+      continue;
+    if (!(l->start < end && start < l->end))
+      continue;
+    if (type != F_UNLCK && l->type == type) {
+      if (l->start <= start && l->end >= end)
+        covered = 1;
+      continue;
+    }
+    if (l->start >= start && l->end <= end)
+      freed++;
+    else if (l->start < start && l->end > end)
+      split = 1;
+  }
+  if (covered)
+    return 0;
+  int need = (type != F_UNLCK ? 1 : 0) + split;
+  if (need > free_slots + freed)
+    return -ENOLCK;
+
+  struct fcntl_lock right;
+  int has_right = 0;
+  for (int i = 0; i < FCNTL_MAX_LOCKS; i++) {
+    struct fcntl_lock *l = &fcntl_locks[i];
+    if (!l->used || l->owner != owner || !fcntl_key_equal(&l->key, key))
+      continue;
+    if (!(l->start < end && start < l->end))
+      continue;
+    if (type != F_UNLCK && l->type == type)
+      continue;
+    if (l->start >= start && l->end <= end) {
+      l->used = 0;
+      *changed = 1;
+    } else if (l->start < start && l->end > end) {
+      right = *l;
+      right.start = end;
+      l->end = start;
+      has_right = 1;
+      *changed = 1;
+    } else if (l->start < start) {
+      l->end = start;
+      *changed = 1;
+    } else {
+      l->start = end;
+      *changed = 1;
+    }
+  }
+  if (has_right) {
+    for (int i = 0; i < FCNTL_MAX_LOCKS; i++) {
+      if (!fcntl_locks[i].used) {
+        fcntl_locks[i] = right;
+        fcntl_locks[i].used = 1;
+        break;
+      }
+    }
+  }
+  if (type != F_UNLCK) {
+    for (int i = 0; i < FCNTL_MAX_LOCKS; i++) {
+      if (!fcntl_locks[i].used) {
+        struct fcntl_lock *l = &fcntl_locks[i];
+        l->used = 1;
+        l->type = (uint8_t)type;
+        l->owner = owner;
+        l->start = start;
+        l->end = end;
+        l->key = *key;
+        *changed = 1;
+        break;
+      }
+    }
+  }
+  int merged = 1;
+  while (merged) {
+    merged = 0;
+    for (int i = 0; i < FCNTL_MAX_LOCKS; i++) {
+      struct fcntl_lock *a = &fcntl_locks[i];
+      if (!a->used)
+        continue;
+      for (int j = i + 1; j < FCNTL_MAX_LOCKS; j++) {
+        struct fcntl_lock *b = &fcntl_locks[j];
+        if (!b->used || a->owner != b->owner || a->type != b->type ||
+            !fcntl_key_equal(&a->key, &b->key))
+          continue;
+        if (!(a->start <= b->end && b->start <= a->end))
+          continue;
+        if (b->start < a->start)
+          a->start = b->start;
+        if (b->end > a->end)
+          a->end = b->end;
+        b->used = 0;
+        *changed = 1;
+        merged = 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static void fcntl_release_key(int owner, const struct fcntl_key *key) {
+  if (key->kind == 0)
+    return;
+  int changed = 0;
+  uint64_t flags;
+  spin_lock_irqsave(&fcntl_lock, &flags);
+  for (int i = 0; i < FCNTL_MAX_LOCKS; i++) {
+    struct fcntl_lock *l = &fcntl_locks[i];
+    if (l->used && l->owner == owner && fcntl_key_equal(&l->key, key)) {
+      l->used = 0;
+      changed = 1;
+    }
+  }
+  int woken = 0;
+  if (changed)
+    woken = fcntl_wake_waiters_locked();
+  spin_unlock_irqrestore(&fcntl_lock, flags);
+  if (woken)
+    sched_kick_idle();
+}
+
+static void fcntl_release_entry(int owner, struct fdent *e) {
+  struct fcntl_key key;
+  fcntl_key_init(&key, e);
+  fcntl_release_key(owner, &key);
+}
+
+static void fcntl_release_owner(int owner) {
+  int changed = 0;
+  uint64_t flags;
+  spin_lock_irqsave(&fcntl_lock, &flags);
+  for (int i = 0; i < FCNTL_MAX_LOCKS; i++) {
+    struct fcntl_lock *l = &fcntl_locks[i];
+    if (l->used && l->owner == owner) {
+      l->used = 0;
+      changed = 1;
+    }
+  }
+  int woken = 0;
+  if (changed)
+    woken = fcntl_wake_waiters_locked();
+  spin_unlock_irqrestore(&fcntl_lock, flags);
+  if (woken)
+    sched_kick_idle();
+}
+
+static int64_t fcntl_lock_cmd(int pid, const struct fcntl_fdinfo *info,
+                              int cmd, void *arg) {
+  if (!access_ok(arg, sizeof(struct kflock)))
+    return -EFAULT;
+  struct kflock fl;
+  memcpy(&fl, arg, sizeof(fl));
+  int type = fl.l_type;
+  if (type != F_RDLCK && type != F_WRLCK && type != F_UNLCK)
+    return -EINVAL;
+  if (cmd == F_GETLK && type == F_UNLCK)
+    return -EINVAL;
+  uint64_t start, end;
+  int rr = fcntl_range(&fl, info->pos, info->size, &start, &end);
+  if (rr)
+    return rr;
+  if (cmd != F_GETLK) {
+    if (type != F_UNLCK) {
+      int ar = fcntl_check_access(info->flags, type);
+      if (ar)
+        return ar;
+    }
+    if (info->key.kind == 0)
+      return type == F_UNLCK ? 0 : -EBADF;
+  }
+  if (cmd == F_GETLK) {
+    struct fcntl_lock conflict;
+    int have = 0;
+    uint64_t lf;
+    spin_lock_irqsave(&fcntl_lock, &lf);
+    struct fcntl_lock *o =
+        fcntl_find_conflict(pid, &info->key, start, end, type);
+    if (o) {
+      conflict = *o;
+      have = 1;
+    }
+    spin_unlock_irqrestore(&fcntl_lock, lf);
+    if (!have) {
+      fl.l_type = F_UNLCK;
+      memcpy(arg, &fl, sizeof(fl));
+      return 0;
+    }
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = (int16_t)conflict.type;
+    fl.l_whence = 0;
+    fl.l_start = (int64_t)conflict.start;
+    fl.l_len = conflict.end == UINT64_MAX
+                   ? 0
+                   : (int64_t)(conflict.end - conflict.start);
+    fl.l_pid = (int32_t)conflict.owner;
+    memcpy(arg, &fl, sizeof(fl));
+    return 0;
+  }
+  int wait = cmd == F_SETLKW;
+  for (;;) {
+    uint64_t lf;
+    spin_lock_irqsave(&fcntl_lock, &lf);
+    if (type == F_UNLCK) {
+      int changed = 0;
+      int rc = fcntl_apply_locked(pid, &info->key, type, start, end, &changed);
+      if (rc) {
+        spin_unlock_irqrestore(&fcntl_lock, lf);
+        return rc;
+      }
+      int woken = changed ? fcntl_wake_waiters_locked() : 0;
+      spin_unlock_irqrestore(&fcntl_lock, lf);
+      if (woken)
+        sched_kick_idle();
+      return 0;
+    }
+    struct fcntl_lock *o =
+        fcntl_find_conflict(pid, &info->key, start, end, type);
+    if (!o) {
+      int changed = 0;
+      int rc = fcntl_apply_locked(pid, &info->key, type, start, end, &changed);
+      if (rc) {
+        spin_unlock_irqrestore(&fcntl_lock, lf);
+        return rc;
+      }
+      int woken = changed ? fcntl_wake_waiters_locked() : 0;
+      spin_unlock_irqrestore(&fcntl_lock, lf);
+      if (woken)
+        sched_kick_idle();
+      return 0;
+    }
+    if (!wait) {
+      spin_unlock_irqrestore(&fcntl_lock, lf);
+      return -EAGAIN;
+    }
+    uint64_t sf;
+    spin_lock_irqsave(&sched_lock, &sf);
+    if (signal_interrupt()) {
+      spin_unlock_irqrestore(&sched_lock, sf);
+      spin_unlock_irqrestore(&fcntl_lock, lf);
+      return -EINTR;
+    }
+    current->fcntl_waiting = 1;
+    current->state = T_BLOCKED;
+    spin_unlock(&sched_lock);
+    spin_unlock(&fcntl_lock);
+    schedule();
+    irq_restore(lf);
+    spin_lock_irqsave(&sched_lock, &sf);
+    current->fcntl_waiting = 0;
+    spin_unlock_irqrestore(&sched_lock, sf);
+  }
 }
 
 static void epoll_forget_fd(int tgid, int fd);
@@ -1127,6 +1551,7 @@ void cleanup_process_fds(int pid) {
     spin_unlock_irqrestore(fd_lock_of(pid), flags);
 
     flock_release_entry(&e);
+    fcntl_release_entry(pid, &e);
     if (strcmp(e.path, "/epoll") == 0)
       epoll_release(pid, i);
     else
@@ -1149,10 +1574,12 @@ void cleanup_process_fds(int pid) {
     }
     vfs_close(&e.f);
   }
+  fcntl_release_owner(pid);
 }
 
 static void fd_close_entry(int tgid, int fd, struct fdent *e) {
   flock_release_entry(e);
+  fcntl_release_entry(tgid, e);
   if (strcmp(e->path, "/pipe/read") == 0 ||
       strcmp(e->path, "/pipe/write") == 0) {
     struct pipe_buf *pb = e->f.priv;
@@ -1347,16 +1774,18 @@ static void fd_inc_refs(struct fdent *e) {
   }
 }
 
-static int64_t dup_fd_locked(int oldfd, int cloexec) {
+static int64_t dup_fd_locked(int oldfd, int cloexec, int minfd) {
   if (oldfd < 0 || oldfd >= MAXFD || !fdtable[oldfd].used)
     return -EBADF;
-  int i = fd_alloc_locked();
+  int i = fd_alloc_from_locked(minfd);
   if (i < 0)
     return i;
   fdtable[i] = fdtable[oldfd];
   fd_inc_refs(&fdtable[i]);
   if (cloexec)
     fdtable[i].flags |= O_CLOEXEC;
+  else
+    fdtable[i].flags &= ~O_CLOEXEC;
   return i;
 }
 
@@ -1364,28 +1793,43 @@ static int64_t sys_dupfd(int oldfd) {
   int pid = fd_tgid();
   uint64_t flags;
   spin_lock_irqsave(fd_lock_of(pid), &flags);
-  int64_t ret = dup_fd_locked(oldfd, 0);
+  int64_t ret = dup_fd_locked(oldfd, 0, 3);
   spin_unlock_irqrestore(fd_lock_of(pid), flags);
   return ret;
 }
 
 static int64_t sys_fcntl(int fd, int cmd, uint64_t arg) {
   int pid = fd_tgid();
+  if (fd < 0 || fd >= MAXFD)
+    return -EBADF;
   uint64_t flags;
   spin_lock_irqsave(fd_lock_of(pid), &flags);
-  if (fd < 0 || fd >= MAXFD || !fdtable[fd].used) {
+  if (!fdtable[fd].used) {
     spin_unlock_irqrestore(fd_lock_of(pid), flags);
     return -EBADF;
+  }
+  if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW) {
+    struct fcntl_fdinfo info;
+    info.flags = fdtable[fd].flags;
+    info.pos = fdtable[fd].f.pos;
+    info.size = fdtable[fd].f.size;
+    fcntl_key_init(&info.key, &fdtable[fd]);
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return fcntl_lock_cmd(pid, &info, cmd, (void *)arg);
   }
 
   int64_t ret;
   switch (cmd) {
   case F_DUPFD:
-    ret = dup_fd_locked(fd, 0);
+  case F_DUPFD_CLOEXEC: {
+    int64_t minfd = (int64_t)arg;
+    if (minfd < 0 || minfd >= MAXFD) {
+      ret = -EINVAL;
+      break;
+    }
+    ret = dup_fd_locked(fd, cmd == F_DUPFD_CLOEXEC, (int)minfd);
     break;
-  case F_DUPFD_CLOEXEC:
-    ret = dup_fd_locked(fd, 1);
-    break;
+  }
   case F_GETFD:
     ret = (fdtable[fd].flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
     break;
@@ -1397,7 +1841,7 @@ static int64_t sys_fcntl(int fd, int cmd, uint64_t arg) {
     ret = 0;
     break;
   case F_GETFL:
-    ret = fdtable[fd].flags & ~(O_CLOEXEC);
+    ret = fdtable[fd].flags & (3 | O_APPEND | O_NONBLOCK);
     break;
   case F_SETFL: {
     uint64_t allowed = O_NONBLOCK | O_APPEND;

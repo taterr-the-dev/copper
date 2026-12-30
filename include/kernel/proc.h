@@ -69,6 +69,7 @@ struct task {
     uint8_t kill_quiet;
     uint8_t waiting_child;
     uint8_t flock_waiting;
+    uint8_t fcntl_waiting;
     uint32_t uid;
     uint32_t gid;
     uint32_t euid;

@@ -121,7 +121,9 @@
 #define EMLINK 31
 #define EPIPE 32
 #define ENAMETOOLONG 36
+#define ENOLCK 37
 #define ERANGE 34
+#define EOVERFLOW 75
 #define ENOSYS 38
 #define ENOTEMPTY 39
 #define ENOTSOCK 88
