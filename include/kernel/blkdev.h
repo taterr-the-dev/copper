@@ -14,7 +14,6 @@ int blkdev_register(struct blkdev *);
 struct blkdev *blkdev_by_name(const char *);
 int ramdisk_attach(uint64_t, uint64_t);
 #endif
-int ata_init(void);
 int blkdev_count(void);
 struct blkdev *blkdev_get(int i);
 void blkdev_scan_partitions(struct blkdev *);

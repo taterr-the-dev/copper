@@ -1,5 +1,6 @@
 #include <autoconf.h>
 #include <kernel/blkdev.h>
+#include <kernel/ata.h>
 #include <kernel/console.h>
 #include <kernel/klog.h>
 #include <kernel/gdt.h>

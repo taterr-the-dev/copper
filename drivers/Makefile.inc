@@ -12,7 +12,7 @@ ifeq ($(CONFIG_PS2_MOUSE),y)
     CFILES += drivers/mouse.c
 endif
 ifeq ($(CONFIG_ATA),y)
-    CFILES += drivers/ata.c
+    CFILES += drivers/ata/ata.c drivers/ata/ata_io.c drivers/ata/pci.c drivers/ata/pio.c drivers/ata/dma.c
 endif
 ifeq ($(CONFIG_RAMDISK),y)
     CFILES += drivers/ramdisk.c

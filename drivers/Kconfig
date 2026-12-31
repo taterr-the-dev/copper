@@ -53,8 +53,11 @@ config PCI_RAMDISK
     default y
 
 config ATA
-	bool "ATA IDE PIO disk driver"
+	bool "ATA/IDE disk subsystem"
 	default y
+	help
+	  Enables the ATA subsystem with PCI IDE controller support,
+	  PIO and bus-master DMA transports.
 
 endmenu
 
