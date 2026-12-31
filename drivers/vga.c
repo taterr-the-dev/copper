@@ -2,7 +2,7 @@
 #ifdef CONFIG_VGA_TEXT
 #include <drivers/vga.h>
 #include <kernel/types.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/pmm.h>
 
 #ifndef CONFIG_VGA_WIDTH

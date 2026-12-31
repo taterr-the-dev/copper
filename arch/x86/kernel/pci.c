@@ -1,5 +1,5 @@
-#include <kernel/pci.h>
-#include <kernel/io.h>
+#include <drivers/pci.h>
+#include <drivers/io.h>
 #include <kernel/console.h>
 #include <kernel/string.h>
 #include <kernel/acpi.h>

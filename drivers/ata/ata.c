@@ -1,7 +1,7 @@
 #include <autoconf.h>
 #ifdef CONFIG_ATA
-#include <kernel/ata.h>
-#include <kernel/blkdev.h>
+#include <drivers/ata.h>
+#include <drivers/blkdev.h>
 #include <kernel/console.h>
 #include <kernel/string.h>
 #include "ata.h"

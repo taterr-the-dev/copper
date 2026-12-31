@@ -1,4 +1,4 @@
-#include <kernel/acpi_bus.h>
+#include <drivers/acpi_bus.h>
 #include <kernel/acpi.h>
 #include <kernel/console.h>
 #include <kernel/kmalloc.h>

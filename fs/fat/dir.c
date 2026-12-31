@@ -1,5 +1,5 @@
 #include "fat.h"
-#include <kernel/blkdev.h>
+#include <drivers/blkdev.h>
 #include <kernel/syscall.h>
 
 #define LFN_MAX 20

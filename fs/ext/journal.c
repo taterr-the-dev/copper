@@ -1,5 +1,5 @@
 #include "ext.h"
-#include <kernel/blkdev.h>
+#include <drivers/blkdev.h>
 
 #define JBD2_MAGIC 0xC03B3998u
 #define JBD2_DESCRIPTOR 1

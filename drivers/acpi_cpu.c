@@ -1,4 +1,4 @@
-#include <kernel/acpi_bus.h>
+#include <drivers/acpi_bus.h>
 #include <kernel/console.h>
 
 static int cpu_probe(struct acpi_device *dev) {

@@ -1,5 +1,5 @@
 #include <autoconf.h>
-#include <kernel/blkdev.h>
+#include <drivers/blkdev.h>
 #include <kernel/console.h>
 #include <kernel/klog.h>
 #include <kernel/kmalloc.h>
@@ -39,7 +39,7 @@ static inline int fd_tgid(void) {
 }
 extern volatile uint64_t timer_ticks;
 #ifdef CONFIG_TTY
-#include <kernel/tty.h>
+#include <drivers/tty.h>
 struct tty *console_tty = NULL;
 int console_tty_write(struct tty *t, const char *b, size_t l) {
   (void)t;

@@ -2,7 +2,7 @@
 #include <kernel/arch.h>
 #include <kernel/pmm.h>
 #include <kernel/string.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 
 void *arch_acpi_map_phys(uint64_t phys_addr, size_t size) {
     (void)size;

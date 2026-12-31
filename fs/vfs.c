@@ -1,5 +1,5 @@
 #include <autoconf.h>
-#include <kernel/blkdev.h>
+#include <drivers/blkdev.h>
 #include <kernel/console.h>
 #include <kernel/fs.h>
 #include <kernel/proc.h>

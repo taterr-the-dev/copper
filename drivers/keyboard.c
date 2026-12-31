@@ -1,7 +1,7 @@
 #include <kernel/console.h>
 #include <kernel/interrupts.h>
-#include <kernel/io.h>
-#include <kernel/tty.h>
+#include <drivers/io.h>
+#include <drivers/tty.h>
 #include <kernel/proc.h>
 
 static const char map[128] = {

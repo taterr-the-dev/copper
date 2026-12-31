@@ -1,6 +1,6 @@
 #include <autoconf.h>
-#include <kernel/blkdev.h>
-#include <kernel/ata.h>
+#include <drivers/blkdev.h>
+#include <drivers/ata.h>
 #include <kernel/console.h>
 #include <kernel/klog.h>
 #include <kernel/gdt.h>
@@ -44,9 +44,9 @@ extern void user_thread(void *);
 #include <kernel/timer.h>
 #include <kernel/arch.h>
 #include <kernel/acpi.h>
-#include <kernel/acpi_bus.h>
-#include <kernel/pci.h>
-#include <kernel/fbcon.h>
+#include <drivers/acpi_bus.h>
+#include <drivers/pci.h>
+#include <drivers/fbcon.h>
 #ifdef CONFIG_LAPIC
 #include <kernel/ioapic.h>
 #endif

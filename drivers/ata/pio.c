@@ -1,6 +1,6 @@
 #include <autoconf.h>
 #ifdef CONFIG_ATA
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include "ata.h"
 
 int ata_pio_transfer(struct ata_device *dev, uint64_t lba, uint32_t count,

@@ -1,13 +1,13 @@
 #include <autoconf.h>
 #include <kernel/console.h>
 #include <kernel/interrupts.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/pmm.h>
 #include <kernel/string.h>
 #include <kernel/types.h>
 #include <kernel/vm.h>
 #include <kernel/arch.h>
-#include <kernel/pci.h>
+#include <drivers/pci.h>
 #include <kernel/spinlock.h>
 
 #ifdef CONFIG_NET_E1000

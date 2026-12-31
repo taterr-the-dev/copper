@@ -1,7 +1,7 @@
 #include <autoconf.h>
 #include <kernel/console.h>
 #include <kernel/interrupts.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/panic.h>
 #include <kernel/klog.h>
 #include <kernel/arch.h>

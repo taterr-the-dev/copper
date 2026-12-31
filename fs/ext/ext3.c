@@ -1,5 +1,5 @@
 #include "ext.h"
-#include <kernel/blkdev.h>
+#include <drivers/blkdev.h>
 
 int ext3_mount(struct blkdev *dev, void **sbp)
 {

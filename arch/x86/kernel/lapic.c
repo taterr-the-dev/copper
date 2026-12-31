@@ -3,7 +3,7 @@
 #include <kernel/msr.h>
 #include <kernel/vm.h>
 #include <kernel/pmm.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/acpi.h>
 
 #define LAPIC_BASE_MSR 0x1B

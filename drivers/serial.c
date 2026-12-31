@@ -1,7 +1,7 @@
 #include <autoconf.h>
 #ifdef CONFIG_SERIAL_UART
 #include <drivers/serial.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 
 static const uint16_t com_ports[4] = {0x3F8, 0x2F8, 0x3E8, 0x2E8};
 

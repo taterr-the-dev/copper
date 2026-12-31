@@ -3,7 +3,7 @@
 #include <kernel/proc.h>
 #include <kernel/string.h>
 #include <kernel/syscall.h>
-#include <kernel/tty.h>
+#include <drivers/tty.h>
 #include <kernel/arch.h>
 
 extern void yield(void);

@@ -1,5 +1,5 @@
 #include <kernel/interrupts.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/spinlock.h>
 #define P1 0x20
 #define P2 0xA0

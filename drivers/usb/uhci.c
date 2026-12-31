@@ -1,9 +1,9 @@
 #include <kernel/types.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/console.h>
-#include <kernel/pci.h>
+#include <drivers/pci.h>
 #include <kernel/pmm.h>
-#include <kernel/tty.h>
+#include <drivers/tty.h>
 
 extern void hex64(uint64_t v);
 

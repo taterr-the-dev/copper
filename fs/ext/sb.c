@@ -1,5 +1,5 @@
 #include "ext.h"
-#include <kernel/blkdev.h>
+#include <drivers/blkdev.h>
 
 extern int bcache_read(const void *dev, uint64_t disk_block, void *buf, uint32_t len);
 extern void bcache_store(const void *dev, uint64_t disk_block, const void *buf, uint32_t len);

@@ -1,6 +1,6 @@
 #include <autoconf.h>
 #ifdef CONFIG_ATA
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/pmm.h>
 #include <kernel/string.h>
 #include "ata.h"

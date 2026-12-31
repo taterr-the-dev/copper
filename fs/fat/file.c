@@ -1,5 +1,5 @@
 #include "fat.h"
-#include <kernel/blkdev.h>
+#include <drivers/blkdev.h>
 #include <kernel/syscall.h>
 
 struct fat_file *alloc_fat_file(void)

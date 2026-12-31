@@ -3,7 +3,7 @@
 
 #include <kernel/kmalloc.h>
 #include <kernel/string.h>
-#include <kernel/tty.h>
+#include <drivers/tty.h>
 
 static int pty_count = 0;
 #define MAX_PTY 16

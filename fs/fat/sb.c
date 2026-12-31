@@ -1,5 +1,5 @@
 #include "fat.h"
-#include <kernel/blkdev.h>
+#include <drivers/blkdev.h>
 
 uint8_t fat_sec_buf[8192];
 

@@ -1,5 +1,5 @@
 #include <kernel/types.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/console.h>
 #include <kernel/interrupts.h>
 #include <kernel/proc.h>

@@ -1,6 +1,6 @@
 #include <autoconf.h>
 #ifdef CONFIG_ATA
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include "ata.h"
 
 static uint8_t ata_devhead(struct ata_device *dev)

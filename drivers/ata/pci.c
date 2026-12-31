@@ -1,6 +1,6 @@
 #include <autoconf.h>
 #ifdef CONFIG_ATA
-#include <kernel/pci.h>
+#include <drivers/pci.h>
 #include <kernel/string.h>
 #include "ata.h"
 

@@ -1,5 +1,5 @@
 #include <kernel/spinlock.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 
 static void raw_puts(const char *s) {
     for (; *s; s++) {

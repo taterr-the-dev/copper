@@ -2,7 +2,7 @@
 #include <kernel/acpi.h>
 #include <kernel/console.h>
 #include <kernel/string.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/gdt.h>
 #include <kernel/percpu.h>
 #include <kernel/lapic.h>

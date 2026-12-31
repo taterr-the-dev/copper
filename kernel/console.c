@@ -2,7 +2,7 @@
 #include <kernel/console.h>
 #include <kernel/klog.h>
 #include <kernel/arch.h>
-#include <kernel/fbcon.h>
+#include <drivers/fbcon.h>
 #ifdef CONFIG_SERIAL_UART
 #include <drivers/serial.h>
 #endif

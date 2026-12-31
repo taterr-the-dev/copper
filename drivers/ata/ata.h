@@ -1,7 +1,7 @@
 #ifndef _DRIVERS_ATA_ATA_H
 #define _DRIVERS_ATA_ATA_H
 
-#include <kernel/blkdev.h>
+#include <drivers/blkdev.h>
 #include <kernel/spinlock.h>
 #include <kernel/types.h>
 

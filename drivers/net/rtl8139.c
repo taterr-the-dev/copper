@@ -2,11 +2,11 @@
 #include <kernel/console.h>
 #include <kernel/interrupts.h>
 #include <kernel/spinlock.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/pmm.h>
 #include <kernel/string.h>
 #include <kernel/types.h>
-#include <kernel/pci.h>
+#include <drivers/pci.h>
 
 #ifdef CONFIG_NET_RTL8139
 extern void netif_rx_packet(uint8_t *pkt, int len);

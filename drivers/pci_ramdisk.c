@@ -1,12 +1,12 @@
 #include <autoconf.h>
 #include <kernel/console.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 #include <kernel/pmm.h>
 #include <kernel/vm.h>
 #include <kernel/types.h>
 #include <kernel/string.h>
 #include <kernel/arch.h>
-#include <kernel/pci.h>
+#include <drivers/pci.h>
 
 extern void put_u64(uint64_t v);
 extern void hex64(uint64_t v);

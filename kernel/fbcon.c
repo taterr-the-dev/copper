@@ -1,6 +1,6 @@
 #include <kernel/types.h>
 #include <kernel/string.h>
-#include <kernel/fbcon.h>
+#include <drivers/fbcon.h>
 #include <kernel/font8x8.h>
 
 #define CHAR_W 8

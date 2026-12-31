@@ -1,5 +1,5 @@
 #include <kernel/time.h>
-#include <kernel/io.h>
+#include <drivers/io.h>
 
 static uint8_t cmos_read(uint8_t reg) {
   outb(0x70, reg);
