@@ -49,6 +49,7 @@ struct fs_ops {
     int (*readlink)(void *sb, const char *path, char *buf, size_t bufsz);
     int (*truncate)(struct fs_file *f, uint64_t length);
     int (*rename)(void *sb, const char *oldpath, const char *newpath);
+    int (*symlink)(void *sb, const char *path, const char *target);
 };
 
 struct mount_point {
@@ -67,6 +68,11 @@ int fs_try_mount(struct blkdev *d, struct fs_ops **out_ops, void **out_sb);
 int vfs_umount(const char *mount_path);
 const char *vfs_name(void);
 
+#define VFS_FOLLOW 1
+#define VFS_ALLOW_MISSING 2
+
+int vfs_resolve_at(int dfd, const char *path, int flags, char *out, size_t outsz);
+int vfs_open_resolved(const char *path, struct fs_file *f);
 int vfs_open(const char *path, struct fs_file *f);
 int64_t vfs_read(struct fs_file *f, void *buf, size_t len);
 int64_t vfs_write(struct fs_file *f, const void *buf, size_t len);
@@ -78,6 +84,7 @@ int vfs_unlink(const char *path);
 int vfs_mkdir(const char *path, uint32_t mode);
 int vfs_rmdir(const char *path);
 int vfs_readlink(const char *path, char *buf, size_t bufsz);
+int vfs_symlink(const char *path, const char *target);
 
 int vfs_check_perm(struct fs_file *f, int access_mode);
 

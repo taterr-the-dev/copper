@@ -35,6 +35,7 @@ struct fs_ops ext4_fs = {
 	.mkdir = ext_mkdir,
 	.rmdir = ext_rmdir,
 	.readlink = ext_readlink,
+	.symlink = ext_symlink,
 	.truncate = ext_truncate,
   .rename = ext_rename
 };

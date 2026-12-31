@@ -56,6 +56,10 @@ int console_tty_write(struct tty *t, const char *b, size_t l) {
 #define O_APPEND 00002000
 #define O_CLOEXEC  02000000
 #define O_NONBLOCK 0x800
+#define O_NOFOLLOW 0x20000
+#define AT_FDCWD -100
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR 0x200
 #define FD_CLOEXEC 1
 #define F_DUPFD         0
 #define F_GETFD         1
@@ -157,6 +161,26 @@ __attribute__((unused)) static size_t safe_strnlen(const char *s, size_t maxlen)
   while (len < maxlen && s[len] != '\0')
     len++;
   return len;
+}
+
+static int64_t resolve_user_at(int dfd, const char *p, int flags,
+                               char *out, size_t outsz) {
+  if (!p || !access_ok(p, 1))
+    return -EFAULT;
+  return vfs_resolve_at(dfd, p, flags, out, outsz);
+}
+
+static int copy_user_string(const char *src, char *dst, size_t max) {
+  if (!src || !access_ok(src, 1))
+    return -EFAULT;
+  for (size_t i = 0; i < max; i++) {
+    if (!access_ok(src + i, 1))
+      return -EFAULT;
+    dst[i] = src[i];
+    if (!dst[i])
+      return 0;
+  }
+  return -ENAMETOOLONG;
 }
 
 static int64_t sys_getpid(void) { return current ? current->tgid : 0; }
@@ -338,18 +362,17 @@ static int64_t sys_chroot(const char *p) {
     return -EPERM;
   if (current->euid != 0)
     return -EPERM;
-  if (!access_ok(p, 1))
-    return -EFAULT;
   char abs[256];
-  resolve_path(p, abs, sizeof(abs));
-  if (!abs[0])
-    return -ENOENT;
+  int64_t rr = resolve_user_at(AT_FDCWD, p, VFS_FOLLOW, abs, sizeof(abs));
+  if (rr)
+    return rr;
   size_t rl = strlen(abs);
   if (rl >= sizeof(current->root))
     return -ENAMETOOLONG;
   struct fs_file f;
-  if (vfs_open(abs, &f))
-    return -ENOENT;
+  int or = vfs_open_resolved(abs, &f);
+  if (or)
+    return or;
   int isdir = (f.mode & 0170000) == 0040000;
   vfs_close(&f);
   if (!isdir)
@@ -1199,11 +1222,21 @@ void setup_std_fds(int pid) {
 }
 
 static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
-  (void)dfd;
   (void)mo;
 
   char full_path[256];
-  resolve_path(p, full_path, sizeof(full_path));
+  int nofollow = (fl & O_NOFOLLOW) != 0;
+  int excl = (fl & O_CREAT) && (fl & O_EXCL);
+  int rflags = 0;
+  if (excl || nofollow)
+    rflags = (fl & O_CREAT) ? VFS_ALLOW_MISSING : 0;
+  else
+    rflags = VFS_FOLLOW | ((fl & O_CREAT) ? VFS_ALLOW_MISSING : 0);
+  int64_t rr = resolve_user_at(dfd, p, rflags, full_path,
+                               sizeof(full_path));
+  if (rr)
+    return rr;
+
   if (strcmp(full_path, "/dev/ptmx") == 0) {
     int pid = fd_tgid();
     uint64_t flags;
@@ -1241,34 +1274,28 @@ static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
   memset(&ne, 0, sizeof(ne));
   ne.flags = fl;
 
-#ifdef CONFIG_TTY
-  if (strcmp(full_path, "/dev/console") == 0 ||
-      strcmp(full_path, "/dev/tty") == 0 ||
-      strcmp(full_path, "/dev/stdin") == 0 ||
-      strcmp(full_path, "/dev/stdout") == 0 ||
-      strcmp(full_path, "/dev/stderr") == 0) {
-    if (!console_tty) {
-      extern int console_tty_write(struct tty * t, const char *b, size_t l);
-      static struct tty_ops console_ops = {.write = (void *)console_tty_write};
-      console_tty = tty_alloc("console", &console_ops);
-    }
-    if (console_tty)
-      ne.f.tty = console_tty;
+  struct fs_file probe;
+  int exists = vfs_open_resolved(full_path, &probe) == 0;
+  int is_symlink = 0;
+  if (exists) {
+    is_symlink = ((probe.mode & 0170000) == 0120000);
+    vfs_close(&probe);
+    if (excl)
+      return -EEXIST;
+    if (nofollow && is_symlink)
+      return -ELOOP;
   }
-#endif
-
-  if (fl & O_CREAT) {
+  if ((fl & O_CREAT) && !exists) {
     int cr = vfs_create(full_path);
-    if (cr != 0) {
-      if (cr == -EEXIST && !(fl & O_EXCL)) {
-      } else {
-        return cr;
-      }
-    }
+    if (cr != 0)
+      return cr;
+  } else if (!exists) {
+    return -ENOENT;
   }
 
-  if (vfs_open(full_path, &ne.f))
-    return -ENOENT;
+  int or = vfs_open_resolved(full_path, &ne.f);
+  if (or)
+    return or;
 
   int am = 4;
   if ((fl & 3) == 1)
@@ -1301,7 +1328,8 @@ static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
       static struct tty_ops console_ops = {.write = (void *)console_tty_write};
       console_tty = tty_alloc("console", &console_ops);
     }
-    ne.f.tty = console_tty;
+    if (console_tty)
+      ne.f.tty = console_tty;
   }
 #endif
 
@@ -1893,44 +1921,55 @@ static int64_t sys_mount(const char *source, const char *target,
 }
 static int64_t sys_umount(const char *target) { return vfs_umount(target); }
 
-static int64_t sys_unlink(const char *path) {
+static int64_t sys_unlinkat(int dfd, const char *path, int flags) {
   char abs_path[256];
-  resolve_path(path, abs_path, sizeof(abs_path));
+  int64_t rr = resolve_user_at(dfd, path, 0, abs_path, sizeof(abs_path));
+  if (rr)
+    return rr;
+  if (flags & AT_REMOVEDIR)
+    return vfs_rmdir(abs_path);
   return vfs_unlink(abs_path);
 }
 
-static int64_t sys_unlinkat(int dfd, const char *path, int flags) {
-  (void)dfd;
+static int64_t sys_unlink(const char *path) {
+  return sys_unlinkat(AT_FDCWD, path, 0);
+}
+
+static int64_t sys_mkdirat(int dfd, const char *path, uint32_t mode) {
   char abs_path[256];
-  resolve_path(path, abs_path, sizeof(abs_path));
-  if (flags & 0x200) {
-    return vfs_rmdir(abs_path);
-  }
-  return vfs_unlink(abs_path);
+  int64_t rr = resolve_user_at(dfd, path, VFS_ALLOW_MISSING, abs_path,
+                               sizeof(abs_path));
+  if (rr)
+    return rr;
+  return vfs_mkdir(abs_path, mode);
 }
 
 static int64_t sys_mkdir(const char *path, uint32_t mode) {
-  char abs_path[256];
-  resolve_path(path, abs_path, sizeof(abs_path));
-  return vfs_mkdir(abs_path, mode);
+  return sys_mkdirat(AT_FDCWD, path, mode);
 }
 
 static int64_t sys_rmdir(const char *path) {
   char abs_path[256];
-  resolve_path(path, abs_path, sizeof(abs_path));
+  int64_t rr = resolve_user_at(AT_FDCWD, path, 0, abs_path,
+                               sizeof(abs_path));
+  if (rr)
+    return rr;
   return vfs_rmdir(abs_path);
 }
 
-static int64_t stat_path(const char *p, void *st) {
+static int64_t stat_path_at(int dfd, const char *p, int follow, void *st) {
   if (!access_ok(st, 144))
     return -EFAULT;
   char abs_path[256];
-  resolve_path(p, abs_path, sizeof(abs_path));
+  int64_t rr = resolve_user_at(dfd, p, follow ? VFS_FOLLOW : 0, abs_path,
+                               sizeof(abs_path));
+  if (rr)
+    return rr;
 
   struct fs_file f;
-  if (vfs_open(abs_path, &f) != 0) {
-    return -ENOENT;
-  }
+  int or = vfs_open_resolved(abs_path, &f);
+  if (or != 0)
+    return or;
 
   uint8_t k_st[144];
   memset(k_st, 0, 144);
@@ -1950,7 +1989,7 @@ static int64_t stat_path(const char *p, void *st) {
   memcpy(u + 40, &rdev, 8);
 
   uint64_t sz = f.size;
-  if (mode & 0040000)
+  if ((mode & 0170000) == 0040000)
     sz = 4096;
   memcpy(u + 48, &sz, 8);
 
@@ -1978,16 +2017,18 @@ static int64_t sys_statx(int dfd, const char *path, int flags,
                          unsigned int mask, struct statx *stx) {
   if (!access_ok(stx, sizeof(struct statx)))
     return -EFAULT;
-  (void)dfd;
-  (void)flags;
   (void)mask;
 
   char abs_path[256];
-  resolve_path(path, abs_path, sizeof(abs_path));
+  int follow = !(flags & AT_SYMLINK_NOFOLLOW);
+  int64_t rr = resolve_user_at(dfd, path, follow ? VFS_FOLLOW : 0,
+                               abs_path, sizeof(abs_path));
+  if (rr)
+    return rr;
   struct fs_file f;
-  if (vfs_open(abs_path, &f) != 0) {
-    return -ENOENT;
-  }
+  int or = vfs_open_resolved(abs_path, &f);
+  if (or != 0)
+    return or;
 
   struct statx k_stx;
   memset(&k_stx, 0, sizeof(k_stx));
@@ -2001,15 +2042,17 @@ static int64_t sys_statx(int dfd, const char *path, int flags,
   k_stx.stx_dev_major = f.dev_major;
   k_stx.stx_dev_minor = f.dev_minor;
   uint64_t sz = f.size;
-  if (f.mode & 0040000) sz = 4096;
+  if ((f.mode & 0170000) == 0040000)
+    sz = 4096;
   k_stx.stx_size = sz;
   k_stx.stx_blocks = (sz + 511) / 512;
   k_stx.stx_rdev_major = f.rdev_major;
   k_stx.stx_rdev_minor = f.rdev_minor;
 
   uint32_t mode = f.mode;
-  if (mode == 0) mode = 0100644;
-  k_stx.stx_mode = mode;
+  if (mode == 0)
+    mode = 0100644;
+  k_stx.stx_mode = (uint16_t)mode;
 
   vfs_close(&f);
   uint8_t *src = (uint8_t *)&k_stx;
@@ -2021,48 +2064,31 @@ static int64_t sys_statx(int dfd, const char *path, int flags,
   return 0;
 }
 
+static int64_t sys_faccessat(int dfd, const char *p, int m, int flags);
 static int64_t sys_access(const char *p, int m) {
-  char abs_path[256];
-  resolve_path(p, abs_path, sizeof(abs_path));
-
-  struct fs_file f;
-  if (vfs_open(abs_path, &f) == 0) {
-    int ok = (m == 0) || vfs_check_perm(&f, m);
-    vfs_close(&f);
-    return ok ? 0 : -EACCES;
-  }
-
-  struct fs_dirent de;
-  if (vfs_readdir(abs_path, 0, &de) == 0)
-    return m ? -EACCES : 0;
-
-  return -ENOENT;
+  return sys_faccessat(AT_FDCWD, p, m, 0);
 }
 
 static int64_t sys_faccessat(int dfd, const char *p, int m, int flags) {
-  (void)dfd;
-  (void)flags;
-
   char abs_path[256];
-  resolve_path(p, abs_path, sizeof(abs_path));
+  int follow = !(flags & AT_SYMLINK_NOFOLLOW);
+  int64_t rr = resolve_user_at(dfd, p, follow ? VFS_FOLLOW : 0, abs_path,
+                               sizeof(abs_path));
+  if (rr)
+    return rr;
 
-  if (strcmp(abs_path, "/dev/urandom") == 0 || 
+  if (strcmp(abs_path, "/dev/urandom") == 0 ||
       strcmp(abs_path, "/dev/random") == 0) {
     return 0;
   }
 
   struct fs_file f;
-  if (vfs_open(abs_path, &f) == 0) {
-    int ok = (m == 0) || vfs_check_perm(&f, m);
-    vfs_close(&f);
-    return ok ? 0 : -EACCES;
-  }
-
-  struct fs_dirent de;
-  if (vfs_readdir(abs_path, 0, &de) == 0)
-    return m ? -EACCES : 0;
-
-  return -ENOENT;
+  int or = vfs_open_resolved(abs_path, &f);
+  if (or != 0)
+    return or;
+  int ok = (m == 0) || vfs_check_perm(&f, m);
+  vfs_close(&f);
+  return ok ? 0 : -EACCES;
 }
 
 struct file_vma {
@@ -2589,15 +2615,38 @@ static int64_t sys_uname(struct utsname *u) {
   copy_str(u->domainname, "(none)", 65);
   return 0;
 }
-static int64_t sys_readlink(const char *p, char *b, size_t s) {
+static int64_t sys_readlinkat(int dfd, const char *p, char *b, size_t s) {
   if (!access_ok(b, s))
     return -EFAULT;
   char abs_path[256];
-  resolve_path(p, abs_path, sizeof(abs_path));
+  int64_t rr = resolve_user_at(dfd, p, 0, abs_path, sizeof(abs_path));
+  if (rr)
+    return rr;
   int ret = vfs_readlink(abs_path, b, s);
   if (ret < 0)
     return ret;
   return ret;
+}
+
+static int64_t sys_readlink(const char *p, char *b, size_t s) {
+  return sys_readlinkat(AT_FDCWD, p, b, s);
+}
+
+static int64_t sys_symlinkat(const char *target, int dfd, const char *linkpath) {
+  char tgt[4096];
+  int tr = copy_user_string(target, tgt, sizeof(tgt));
+  if (tr)
+    return tr;
+  char abs_path[256];
+  int64_t rr = resolve_user_at(dfd, linkpath, VFS_ALLOW_MISSING, abs_path,
+                               sizeof(abs_path));
+  if (rr)
+    return rr;
+  return vfs_symlink(abs_path, tgt);
+}
+
+static int64_t sys_symlink(const char *target, const char *linkpath) {
+  return sys_symlinkat(target, AT_FDCWD, linkpath);
 }
 static int64_t sys_syslog(int type, char *buf, int len) {
   switch (type) {
@@ -2824,11 +2873,15 @@ static int64_t sys_ftruncate(int fd, uint64_t length) {
 }
 static int64_t sys_truncate(const char *path, uint64_t length) {
     char abs_path[256];
-    resolve_path(path, abs_path, sizeof(abs_path));
+    int64_t rr = resolve_user_at(AT_FDCWD, path, VFS_FOLLOW, abs_path,
+                                 sizeof(abs_path));
+    if (rr)
+        return rr;
     struct fs_file f;
     memset(&f, 0, sizeof(f));
-    if (vfs_open(abs_path, &f) != 0)
-        return -ENOENT;
+    int or = vfs_open_resolved(abs_path, &f);
+    if (or != 0)
+        return or;
     int64_t r;
     if ((f.mode & 0170000) == 0040000)
         r = -EISDIR;
@@ -3068,70 +3121,22 @@ static int64_t sys_dup2(int oldfd, int newfd) {
 static int64_t sys_chdir(const char *path) {
   if (!path)
     return -EFAULT;
-  char *cwd = cwd_of();
-  if (strcmp(path, ".") == 0) {
-    return 0;
-  }
-
-  if (strcmp(path, "..") == 0) {
-    char *last_slash = NULL;
-    for (int i = strlen(cwd) - 1; i >= 0; i--) {
-      if (cwd[i] == '/') {
-        last_slash = &cwd[i];
-        break;
-      }
-    }
-    if (last_slash && last_slash != cwd) {
-      *last_slash = '\0';
-    } else {
-      cwd[0] = '/';
-      cwd[1] = '\0';
-    }
-    return 0;
-  }
-
-  char new_cwd[256];
-  size_t cwd_len = strlen(cwd);
-  size_t path_len = strlen(path);
-
-  if (path[0] == '/') {
-    if (path_len >= 256)
-      return -ENAMETOOLONG;
-    memcpy(new_cwd, path, path_len + 1);
-  } else {
-    if (cwd_len == 1 && cwd[0] == '/') {
-      if (1 + path_len >= 256)
-        return -ENAMETOOLONG;
-      new_cwd[0] = '/';
-      memcpy(new_cwd + 1, path, path_len + 1);
-    } else {
-      if (cwd_len + 1 + path_len >= 256)
-        return -ENAMETOOLONG;
-      memcpy(new_cwd, cwd, cwd_len);
-      new_cwd[cwd_len] = '/';
-      memcpy(new_cwd + cwd_len + 1, path, path_len + 1);
-    }
-  }
-  size_t len = strlen(new_cwd);
-  while (len > 1 && new_cwd[len - 1] == '/') {
-    new_cwd[--len] = '\0';
-  }
-
+  char abs_path[256];
+  int64_t rr = resolve_user_at(AT_FDCWD, path, VFS_FOLLOW, abs_path,
+                               sizeof(abs_path));
+  if (rr)
+    return rr;
   struct fs_file f;
-  if (vfs_open(new_cwd, &f) != 0) {
-    return -ENOENT;
-  }
-
-  if (!(f.mode & 0040000)) {
-    vfs_close(&f);
-    return -ENOTDIR;
-  }
+  int or = vfs_open_resolved(abs_path, &f);
+  if (or)
+    return or;
+  int isdir = (f.mode & 0170000) == 0040000;
   vfs_close(&f);
-  struct fs_dirent de;
-  if (vfs_readdir(new_cwd, 0, &de) != 0) {
-    return -ENOENT;
-  }
-  memcpy(cwd, new_cwd, strlen(new_cwd) + 1);
+  if (!isdir)
+    return -ENOTDIR;
+  char *cwd = cwd_of();
+  strncpy(cwd, abs_path, 255);
+  cwd[255] = 0;
   return 0;
 }
 
@@ -3540,8 +3545,14 @@ static int64_t sys_rename(const char *oldpath, const char *newpath) {
     if (!oldpath || !newpath) return -EFAULT;
 
     char old_res[256], new_res[256];
-    resolve_path(oldpath, old_res, sizeof(old_res));
-    resolve_path(newpath, new_res, sizeof(new_res));
+    int64_t rr = resolve_user_at(AT_FDCWD, oldpath, 0, old_res,
+                                 sizeof(old_res));
+    if (rr)
+        return rr;
+    rr = resolve_user_at(AT_FDCWD, newpath, VFS_ALLOW_MISSING, new_res,
+                         sizeof(new_res));
+    if (rr)
+        return rr;
 
     struct mount_point *mp = find_mount(old_res);
     struct mount_point *mp_new = find_mount(new_res);
@@ -4186,11 +4197,13 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
   case 3:
     return sys_closefd((int)r->rdi);
   case 4:
-    return stat_path((const char *)r->rdi, (void *)r->rsi);
+    return stat_path_at(AT_FDCWD, (const char *)r->rdi, 1,
+                        (void *)r->rsi);
   case 5:
     return sys_fstatfd((int)r->rdi, (void *)r->rsi);
   case 6:
-    return stat_path((const char *)r->rdi, (void *)r->rsi);
+    return stat_path_at(AT_FDCWD, (const char *)r->rdi, 0,
+                        (void *)r->rsi);
   case 7:
     return sys_poll((struct pollfd *)r->rdi, (unsigned int)r->rsi,
                     (int)r->rdx);
@@ -4238,6 +4251,13 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_ftruncate((int)r->rdi, r->rsi);
   case 83:
     return sys_mkdir((const char *)r->rdi, (uint32_t)r->rsi);
+  case 258:
+    return sys_mkdirat((int)r->rdi, (const char *)r->rsi, (uint32_t)r->rdx);
+  case 88:
+    return sys_symlink((const char *)r->rdi, (const char *)r->rsi);
+  case 266:
+    return sys_symlinkat((const char *)r->rdi, (int)r->rsi,
+                         (const char *)r->rdx);
   case 84:
     return sys_rmdir((const char *)r->rdi);
   case 87:
@@ -4299,11 +4319,13 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
   case 235:
     return sys_utimes((const char *)r->rdi, (const void *)r->rsi);
   case 262:
-    return stat_path((const char *)r->rsi, (void *)r->rdx);
+    return stat_path_at((int)r->rdi, (const char *)r->rsi,
+                        !((int)r->r10 & AT_SYMLINK_NOFOLLOW),
+                        (void *)r->rdx);
   case 263:
     return sys_unlinkat((int)r->rdi, (const char *)r->rsi, (int)r->rdx);
   case 269:
-    return sys_access((const char *)r->rsi, (int)r->rdx);
+    return sys_faccessat((int)r->rdi, (const char *)r->rsi, (int)r->rdx, 0);
   case 280:
     return sys_utimensat((int)r->rdi, (const char *)r->rsi,
                          (const void *)r->rdx, (int)r->r10);
@@ -4441,6 +4463,9 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_renameat2((int)r->rdi, (const char *)r->rsi, (int)r->rdx, (const char *)r->r10, (unsigned int)r->r8);
   case 89:
     return sys_readlink((const char *)r->rdi, (char *)r->rsi, r->rdx);
+  case 267:
+    return sys_readlinkat((int)r->rdi, (const char *)r->rsi,
+                          (char *)r->rdx, r->r10);
   case 96:
     return sys_gettimeofday((struct timeval *)r->rdi, (void *)r->rsi);
   case 97:

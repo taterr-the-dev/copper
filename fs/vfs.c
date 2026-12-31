@@ -7,6 +7,9 @@
 #include <kernel/syscall.h>
 
 #define MAX_MOUNTS 16
+#ifndef AT_FDCWD
+#define AT_FDCWD -100
+#endif
 
 static struct fs_ops *list[8];
 static int cnt;
@@ -15,6 +18,8 @@ static struct mount_point *root_mount = NULL;
 static uint32_t next_dev_minor = 1;
 
 extern struct fs_ops proc_fs, tmp_fs, dev_fs;
+extern int proc_get_task_cwd(int pid, char *buf, size_t sz);
+extern int proc_get_task_fd_path(int pid, int fd, char *buf, size_t sz);
 
 #ifdef CONFIG_FS_EXT2
 extern struct fs_ops ext2_fs;
@@ -193,7 +198,217 @@ const char *vfs_name(void) {
   return root_mount ? root_mount->ops->name : "none";
 }
 
-int vfs_open(const char *p, struct fs_file *f) {
+
+static int vfs_copy_path_out(const char *path, char *out, size_t outsz) {
+  size_t len = strlen(path);
+  if (!out || outsz == 0 || len >= outsz)
+    return -ENAMETOOLONG;
+  memcpy(out, path, len + 1);
+  return 0;
+}
+
+static void vfs_parent_path(const char *cur, const char *root, size_t rootlen,
+                            char *out, size_t outsz) {
+  size_t len = strlen(cur);
+  while (len > rootlen && cur[len - 1] == '/')
+    len--;
+  if (len <= rootlen) {
+    if (rootlen >= outsz)
+      rootlen = outsz - 1;
+    memcpy(out, root, rootlen);
+    out[rootlen] = 0;
+    return;
+  }
+  while (len > rootlen && cur[len - 1] != '/')
+    len--;
+  if (len > rootlen)
+    len--;
+  if (len < rootlen)
+    len = rootlen;
+  if (len >= outsz)
+    len = outsz - 1;
+  memcpy(out, cur, len);
+  out[len] = 0;
+}
+
+static int vfs_join_child(const char *cur, const char *name, size_t nlen,
+                          char *out, size_t outsz) {
+  size_t len = strlen(cur);
+  if (len >= outsz)
+    return -ENAMETOOLONG;
+  memcpy(out, cur, len);
+  if (len == 0 || out[len - 1] != '/') {
+    if (len + 1 >= outsz)
+      return -ENAMETOOLONG;
+    out[len++] = '/';
+  }
+  if (len + nlen >= outsz)
+    return -ENAMETOOLONG;
+  memcpy(out + len, name, nlen);
+  out[len + nlen] = 0;
+  return 0;
+}
+
+int vfs_resolve_at(int dfd, const char *path, int flags, char *out,
+                   size_t outsz) {
+  if (!path || !path[0])
+    return -ENOENT;
+  if (!out || outsz == 0)
+    return -ENAMETOOLONG;
+
+  char cur[1024], rem[1024];
+  const char *root = "/";
+  size_t rootlen = 1;
+  if (current && current->rootlen && current->root[0]) {
+    root = current->root;
+    rootlen = strlen(root);
+    if (rootlen == 0 || rootlen >= sizeof(cur)) {
+      root = "/";
+      rootlen = 1;
+    }
+  }
+
+  if (path[0] == '/') {
+    memcpy(cur, root, rootlen);
+    cur[rootlen] = 0;
+  } else if (dfd == AT_FDCWD) {
+    char cwd[256];
+    cwd[0] = '/';
+    cwd[1] = 0;
+    if (current)
+      proc_get_task_cwd(current->tgid, cwd, sizeof(cwd));
+    if (strlen(cwd) >= sizeof(cur))
+      return -ENAMETOOLONG;
+    strcpy(cur, cwd);
+  } else {
+    char fdpath[128];
+    fdpath[0] = 0;
+    if (!current ||
+        proc_get_task_fd_path(current->tgid, dfd, fdpath, sizeof(fdpath)) != 0)
+      return -EBADF;
+    if (fdpath[0] != '/')
+      return -ENOTDIR;
+    if (strlen(fdpath) >= sizeof(cur))
+      return -ENAMETOOLONG;
+    strcpy(cur, fdpath);
+  }
+
+  if (strlen(path) >= sizeof(rem))
+    return -ENAMETOOLONG;
+  strcpy(rem, path);
+
+  int cur_is_dir = 1;
+  if (path[0] != '/' && dfd != AT_FDCWD) {
+    struct fs_file bf;
+    int br = vfs_open_resolved(cur, &bf);
+    if (br != 0)
+      return br == -1 ? -ENOENT : br;
+    cur_is_dir = ((bf.mode & 0170000) == 0040000);
+    vfs_close(&bf);
+  }
+
+  int links = 0;
+  for (;;) {
+    const char *p = rem;
+    while (*p == '/')
+      p++;
+    if (!*p) {
+      if (!cur_is_dir)
+        return -ENOTDIR;
+      return vfs_copy_path_out(cur, out, outsz);
+    }
+    const char *start = p;
+    while (*p && *p != '/')
+      p++;
+    size_t clen = (size_t)(p - start);
+    if (clen > 255)
+      return -ENAMETOOLONG;
+    if (!cur_is_dir)
+      return -ENOTDIR;
+
+    if (clen == 1 && start[0] == '.') {
+      size_t tail = strlen(p);
+      memmove(rem, p, tail + 1);
+      continue;
+    }
+    if (clen == 2 && start[0] == '.' && start[1] == '.') {
+      char par[sizeof(cur)];
+      vfs_parent_path(cur, root, rootlen, par, sizeof(par));
+      strcpy(cur, par);
+      cur_is_dir = 1;
+      size_t tail = strlen(p);
+      memmove(rem, p, tail + 1);
+      continue;
+    }
+
+    char child[1024];
+    int jr = vfs_join_child(cur, start, clen, child, sizeof(child));
+    if (jr)
+      return jr;
+    const char *after = p;
+    const char *q = after;
+    while (*q == '/')
+      q++;
+    int is_last = (*q == '\0');
+    int trailing = (*after == '/');
+
+    struct fs_file f;
+    int or = vfs_open_resolved(child, &f);
+    if (or != 0) {
+      if ((flags & VFS_ALLOW_MISSING) && is_last)
+        return vfs_copy_path_out(child, out, outsz);
+      return or == -1 ? -ENOENT : or;
+    }
+    uint32_t ft = f.mode & 0170000;
+    vfs_close(&f);
+
+    if (ft == 0120000) {
+      if (is_last && !trailing && !(flags & VFS_FOLLOW))
+        return vfs_copy_path_out(child, out, outsz);
+      if (++links > 40)
+        return -ELOOP;
+      char tgt[1024];
+      int n = vfs_readlink(child, tgt, sizeof(tgt) - 1);
+      if (n < 0)
+        return n == -1 ? -EINVAL : n;
+      if ((size_t)n >= sizeof(tgt) - 1)
+        return -ENAMETOOLONG;
+      tgt[n] = 0;
+      if (n == 0)
+        return -ENOENT;
+      char suffix[1024];
+      size_t alen = strlen(after);
+      if (alen >= sizeof(suffix))
+        return -ENAMETOOLONG;
+      memcpy(suffix, after, alen + 1);
+      size_t tlen = (size_t)n;
+      if (tlen + alen >= sizeof(rem))
+        return -ENAMETOOLONG;
+      if (tgt[0] == '/') {
+        if (rootlen >= sizeof(cur))
+          return -ENAMETOOLONG;
+        memcpy(cur, root, rootlen);
+        cur[rootlen] = 0;
+        cur_is_dir = 1;
+      }
+      memcpy(rem, tgt, tlen);
+      memcpy(rem + tlen, suffix, alen + 1);
+      continue;
+    }
+
+    strcpy(cur, child);
+    cur_is_dir = (ft == 0040000);
+    if (is_last) {
+      if (trailing && !cur_is_dir)
+        return -ENOTDIR;
+      return vfs_copy_path_out(cur, out, outsz);
+    }
+    size_t tail = strlen(after);
+    memmove(rem, after, tail + 1);
+  }
+}
+
+int vfs_open_resolved(const char *p, struct fs_file *f) {
   memset(f, 0, sizeof(*f));
   f->nlink = 0;
   if (istmp(p)) {
@@ -258,6 +473,15 @@ int vfs_open(const char *p, struct fs_file *f) {
       f->mode = 0100644;
   }
   return ret;
+}
+
+int vfs_open(const char *p, struct fs_file *f) {
+  char resolved[1024];
+  int r = vfs_resolve_at(AT_FDCWD, p, VFS_FOLLOW, resolved,
+                         sizeof(resolved));
+  if (r)
+    return r;
+  return vfs_open_resolved(resolved, f);
 }
 
 int vfs_create(const char *p) {
@@ -392,6 +616,16 @@ int vfs_rmdir(const char *p) {
 }
 
 int vfs_readlink(const char *path, char *buf, size_t bufsz) {
+  if (istmp(path)) {
+    if (!tmp_fs.readlink)
+      return -ENOSYS;
+    return tmp_fs.readlink(0, path, buf, bufsz);
+  }
+  if (isproc(path)) {
+    if (!proc_fs.readlink)
+      return -ENOSYS;
+    return proc_fs.readlink(0, path, buf, bufsz);
+  }
   struct mount_point *mp = find_mount(path);
   if (!mp)
     return -ENOENT;
@@ -400,6 +634,25 @@ int vfs_readlink(const char *path, char *buf, size_t bufsz) {
 
   const char *rel_path = get_relative_path(path, mp);
   return mp->ops->readlink(mp->sb, rel_path, buf, bufsz);
+}
+
+int vfs_symlink(const char *path, const char *target) {
+  if (istmp(path)) {
+    if (!tmp_fs.symlink)
+      return -ENOSYS;
+    return tmp_fs.symlink(0, path, target);
+  }
+  if (isproc(path))
+    return -EROFS;
+
+  struct mount_point *mp = find_mount(path);
+  if (!mp)
+    return -ENOENT;
+  if (!mp->ops->symlink)
+    return -ENOSYS;
+
+  const char *rel_path = get_relative_path(path, mp);
+  return mp->ops->symlink(mp->sb, rel_path, target);
 }
 
 int vfs_check_perm(struct fs_file *f, int access_mode) {

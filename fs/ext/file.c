@@ -10,9 +10,9 @@ struct ext_priv {
 int ext_open(void *sbp, const char *path, struct fs_file *f)
 {
     struct ext_sb *s = sbp;
-    uint32_t ino = ext_resolve_with_symlinks(s, path, 0);
+    uint32_t ino = ext_resolve(s, path);
     if (!ino)
-        return -1;
+        return -ENOENT;
 
     uint8_t in[EXT_INODE_MAX];
     if (ext_read_inode(s, ino, in))

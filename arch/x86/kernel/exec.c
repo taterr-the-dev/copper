@@ -178,7 +178,10 @@ static int execve_locked(const char *path, char *const *argv,
   static char resolved_path[256];
   static char k_path[256];
 
-  resolve_path(path, resolved_path, sizeof(resolved_path));
+  int rres = vfs_resolve_at(-100, path, VFS_FOLLOW, resolved_path,
+                            sizeof(resolved_path));
+  if (rres)
+    return rres;
 
   int i = 0;
   while (i < 255 && resolved_path[i]) {

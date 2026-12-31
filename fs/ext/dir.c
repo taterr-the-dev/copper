@@ -4,7 +4,7 @@
 #include <kernel/proc.h>
 
 #define PATH_BUF 1024
-#define MAX_SYMLINKS 8
+#define MAX_SYMLINKS 40
 
 static int ent_ok(struct ext_sb *s, const uint8_t *bb, uint32_t io, uint32_t lim)
 {
@@ -181,9 +181,10 @@ static uint32_t walk(struct ext_sb *s, const char *path, int follow_last)
         if ((ext_rd16(in) & EXT_S_IFMT) == EXT_S_IFLNK && (!last || follow_last)) {
             if (++links > MAX_SYMLINKS)
                 return 0;
-            int n = ext_read_link_target(s, child, in, tgt, PATH_BUF / 2);
+            int n = ext_read_link_target(s, child, in, tgt, PATH_BUF / 2 - 1);
             if (n <= 0)
                 return 0;
+            tgt[n] = 0;
             if (strlen(tgt) + strlen(after) + 2 >= PATH_BUF)
                 return 0;
             strcpy(nrem, tgt);
@@ -266,7 +267,7 @@ static void fill_dirent(struct ext_sb *s, struct fs_dirent *out, const char *nam
     out->name[nl] = 0;
     uint16_t mode = ext_rd16(in);
     out->is_dir = (mode & EXT_S_IFMT) == EXT_S_IFDIR;
-    out->mode = mode & 0xFFF;
+    out->mode = mode;
     out->size = ext_isize(in);
     out->uid = ext_rd16(in + 2);
     out->gid = ext_rd16(in + 24);
@@ -325,7 +326,7 @@ static int inline_readdir(struct ext_sb *s, uint32_t dino, const uint8_t *din, i
 int ext_readdir(void *sbp, const char *path, int idx, struct fs_dirent *out)
 {
     struct ext_sb *s = sbp;
-    uint32_t ino = ext_resolve_with_symlinks(s, path, 0);
+    uint32_t ino = ext_resolve(s, path);
     if (!ino)
         return -1;
     uint8_t in[EXT_INODE_MAX];
@@ -359,7 +360,7 @@ int ext_readdir(void *sbp, const char *path, int idx, struct fs_dirent *out)
                     ext_read_inode(s, ei, cin);
                     uint16_t mode = ext_rd16(cin);
                     out->is_dir = (mode & EXT_S_IFMT) == EXT_S_IFDIR;
-                    out->mode = mode & 0xFFF;
+                    out->mode = mode;
                     out->size = ext_isize(cin);
                     out->uid = ext_rd16(cin + 2);
                     out->gid = ext_rd16(cin + 24);
@@ -763,6 +764,79 @@ int ext_create(void *sbp, const char *path)
         memset(in, 0, s->inode_size);
         ext_write_inode(s, ino, in);
         ext_free_inode(s, ino, 0);
+        return r;
+    }
+    return 0;
+}
+
+int ext_symlink(void *sbp, const char *path, const char *target)
+{
+    struct ext_sb *s = sbp;
+    if (!target || !target[0])
+        return -ENOENT;
+    size_t tl = strlen(target);
+    if (tl > 4095)
+        return -ENAMETOOLONG;
+    uint32_t dir;
+    char name[256];
+    int r = resolve_parent(s, path, &dir, name);
+    if (r)
+        return r;
+    if (!name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return -EEXIST;
+    uint32_t ex;
+    if (dir_find(s, dir, name, strlen(name), &ex, 0) == 0)
+        return -EEXIST;
+
+    uint32_t ino = ext_alloc_inode(s, 0);
+    if (!ino)
+        return -ENOSPC;
+    uint8_t in[EXT_INODE_MAX];
+    new_inode(s, in, EXT_S_IFLNK | 0777, 1);
+    ext_set_isize(in, tl);
+    if (tl < 60) {
+        memcpy(in + 40, target, tl);
+        if (ext_write_inode(s, ino, in)) {
+            ext_free_inode(s, ino, 0);
+            return -EIO;
+        }
+    } else {
+        size_t off = 0;
+        uint32_t blkidx = 0;
+        uint8_t *bb = kmalloc(s->bs);
+        if (!bb) {
+            ext_free_inode(s, ino, 0);
+            return -ENOMEM;
+        }
+        while (off < tl) {
+            uint32_t blk = ext_get_iblock(s, ino, in, blkidx, 1);
+            if (!blk) {
+                kfree(bb);
+                destroy_inode(s, ino, in);
+                return -ENOSPC;
+            }
+            memset(bb, 0, s->bs);
+            size_t chunk = tl - off;
+            if (chunk > s->bs)
+                chunk = s->bs;
+            memcpy(bb, target + off, chunk);
+            if (ext_write_blk(s, blk, bb)) {
+                kfree(bb);
+                destroy_inode(s, ino, in);
+                return -EIO;
+            }
+            off += chunk;
+            blkidx++;
+        }
+        kfree(bb);
+        if (ext_write_inode(s, ino, in)) {
+            destroy_inode(s, ino, in);
+            return -EIO;
+        }
+    }
+    r = add_dirent(s, dir, name, ino, mode_ft(s, EXT_S_IFLNK));
+    if (r) {
+        destroy_inode(s, ino, in);
         return r;
     }
     return 0;

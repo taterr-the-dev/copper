@@ -140,6 +140,7 @@ void ext_inode_add_blocks(struct ext_sb *s, uint8_t *in, int delta);
 uint32_t ext_resolve(struct ext_sb *s, const char *path);
 uint32_t ext_resolve_with_symlinks(struct ext_sb *s, const char *path, int depth);
 int ext_read_link_target(struct ext_sb *s, uint32_t ino, uint8_t *in, char *out, size_t max);
+int ext_symlink(void *sbp, const char *path, const char *target);
 int ext_inline_to_block(struct ext_sb *s, uint32_t ino, uint8_t *in);
 uint32_t ext_inline_size(const struct ext_sb *s, const uint8_t *in);
 void ext_inline_read(const struct ext_sb *s, const uint8_t *in, uint64_t pos, void *out, size_t len);

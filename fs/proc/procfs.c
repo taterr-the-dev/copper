@@ -521,9 +521,8 @@ static int proc_readdir(void *sb, const char *path, int idx, struct fs_dirent *o
 static int copy_link(const char *src, char *buf, size_t bufsz) {
     if (!buf || bufsz == 0) return -EINVAL;
     size_t len = strlen(src);
-    if (len >= bufsz) len = bufsz - 1;
+    if (len > bufsz) len = bufsz;
     memcpy(buf, src, len);
-    buf[len] = 0;
     return (int)len;
 }
 

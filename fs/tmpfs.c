@@ -2,6 +2,7 @@
 #include <kernel/fs.h>
 #include <kernel/kmalloc.h>
 #include <kernel/string.h>
+#include <kernel/syscall.h>
 
 #define MAXT 64
 struct tfile {
@@ -11,6 +12,8 @@ struct tfile {
   uint64_t ino;
   int used;
   int is_dir;
+  int is_symlink;
+  char target[1024];
 };
 static struct tfile tfs[MAXT];
 static uint64_t next_tmp_ino = 2;
@@ -45,7 +48,12 @@ static int tmp_open(void *sb, const char *path, struct fs_file *f) {
   f->size = tfs[i].size;
   f->pos = 0;
   f->ino = tfs[i].ino;
-  f->mode = tfs[i].is_dir ? 040755 : 0100644;
+  if (tfs[i].is_symlink) {
+    f->mode = 0120777;
+    f->size = strlen(tfs[i].target);
+  } else {
+    f->mode = tfs[i].is_dir ? 040755 : 0100644;
+  }
   f->uid = 0;
   f->gid = 0;
   return 0;
@@ -98,6 +106,8 @@ static int tmp_create(void *sb, const char *path) {
   
   tfs[i].used = 1;
   tfs[i].is_dir = 0;
+  tfs[i].is_symlink = 0;
+  tfs[i].target[0] = 0;
   tfs[i].size = 0;
   tfs[i].cap = 0;
   tfs[i].data = 0;
@@ -134,6 +144,8 @@ static int tmp_mkdir(void *sb, const char *path, uint32_t mode) {
 
   tfs[i].used = 1;
   tfs[i].is_dir = 1;
+  tfs[i].is_symlink = 0;
+  tfs[i].target[0] = 0;
   tfs[i].size = 0;
   tfs[i].cap = 0;
   tfs[i].data = 0;
@@ -201,14 +213,58 @@ static int tmp_readdir(void *sb, const char *path, int idx, struct fs_dirent *ou
       
       strncpy(out->name, final_name, sizeof(out->name) - 1);
       out->is_dir = tfs[i].is_dir;
-      out->size = tfs[i].size;
-      out->mode = tfs[i].is_dir ? 0755 : 0644;
+      out->size = tfs[i].is_symlink ? strlen(tfs[i].target) : tfs[i].size;
+      out->mode = tfs[i].is_symlink ? 0120777 : (tfs[i].is_dir ? 0755 : 0644);
       out->uid = 0;
       out->gid = 0;
       return 0;
     }
   }
   return -1;
+}
+
+static int tmp_symlink_path(void *sb, const char *path, const char *target) {
+  (void)sb;
+  if (!path || !target || !target[0])
+    return -ENOENT;
+  const char *n = tname(path);
+  if (!n[0])
+    return -EEXIST;
+  if (strlen(target) >= sizeof(tfs[0].target))
+    return -ENAMETOOLONG;
+  if (tfind(n) >= 0)
+    return -EEXIST;
+  int i = talloc();
+  if (i < 0)
+    return -ENOSPC;
+  tfs[i].used = 1;
+  tfs[i].is_dir = 0;
+  tfs[i].is_symlink = 1;
+  tfs[i].size = 0;
+  tfs[i].cap = 0;
+  tfs[i].data = 0;
+  tfs[i].ino = next_tmp_ino++;
+  strncpy(tfs[i].name, n, sizeof(tfs[i].name) - 1);
+  tfs[i].name[sizeof(tfs[i].name) - 1] = 0;
+  strcpy(tfs[i].target, target);
+  return 0;
+}
+
+static int tmp_readlink_path(void *sb, const char *path, char *buf,
+                             size_t bufsz) {
+  (void)sb;
+  if (!buf || bufsz == 0)
+    return -EINVAL;
+  int i = tfind(tname(path));
+  if (i < 0)
+    return -ENOENT;
+  if (!tfs[i].is_symlink)
+    return -EINVAL;
+  size_t len = strlen(tfs[i].target);
+  if (len > bufsz)
+    len = bufsz;
+  memcpy(buf, tfs[i].target, len);
+  return (int)len;
 }
 
 static int tmp_mount(struct blkdev *d, void **sbp) {
@@ -226,5 +282,7 @@ struct fs_ops tmp_fs = {
   .create = tmp_create,
   .readdir = tmp_readdir,
   .mkdir = tmp_mkdir,
-  .rmdir = tmp_rmdir
+  .rmdir = tmp_rmdir,
+  .readlink = tmp_readlink_path,
+  .symlink = tmp_symlink_path
 };

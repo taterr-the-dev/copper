@@ -38,9 +38,13 @@
 #define SYS_GETCWD 79
 #define SYS_CHDIR 80
 #define SYS_MKDIR 83
+#define SYS_SYMLINK 88
 #define SYS_RMDIR 84
 #define SYS_UNLINK 87
 #define SYS_GETTIMEOFDAY 96
+#define SYS_MKDIRAT 258
+#define SYS_SYMLINKAT 266
+#define SYS_READLINKAT 267
 #define SYS_GETUID 102
 #define SYS_SYSLOG 103
 #define SYS_GETGID 104
@@ -127,6 +131,7 @@
 #define EOVERFLOW 75
 #define ENOSYS 38
 #define ENOTEMPTY 39
+#define ELOOP 40
 #define ENOTSOCK 88
 #define EDESTADDRREQ 89
 #define EMSGSIZE 90

@@ -246,29 +246,36 @@ int ext_read_link_target(struct ext_sb *s, uint32_t ino, uint8_t *in, char *out,
     if ((mode & EXT_S_IFMT) != EXT_S_IFLNK)
         return -1;
     uint32_t size = rd32(in + 4);
-    if (size >= max)
-        size = max - 1;
+    size_t want = size < max ? size : max;
+    if (want == 0)
+        return 0;
     if (ext_inode_is_fast_symlink(s, in)) {
-        memcpy(out, in + 40, size);
-        out[size] = 0;
-        return size;
+        memcpy(out, in + 40, want);
+        return (int)want;
     }
-    uint32_t blk = ext_get_iblock(s, ino, in, 0, 0);
-    if (!blk)
-        return -1;
     uint8_t *tmp = kmalloc(s->bs);
     if (!tmp)
         return -1;
-    if (ext_read_blk(s, blk, tmp)) {
-        kfree(tmp);
-        return -1;
+    size_t done = 0;
+    while (done < want) {
+        uint32_t blk = ext_get_iblock(s, ino, in, (uint32_t)(done / s->bs), 0);
+        if (!blk) {
+            kfree(tmp);
+            return done ? (int)done : -1;
+        }
+        if (ext_read_blk(s, blk, tmp)) {
+            kfree(tmp);
+            return done ? (int)done : -1;
+        }
+        size_t off = done % s->bs;
+        size_t chunk = s->bs - off;
+        if (chunk > want - done)
+            chunk = want - done;
+        memcpy(out + done, tmp + off, chunk);
+        done += chunk;
     }
-    if (size > s->bs)
-        size = s->bs;
-    memcpy(out, tmp, size);
-    out[size] = 0;
     kfree(tmp);
-    return size;
+    return (int)done;
 }
 
 int ext_inode_is_fast_symlink(struct ext_sb *s, const uint8_t *in)
