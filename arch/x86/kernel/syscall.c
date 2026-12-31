@@ -4193,7 +4193,7 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
   case 1:
     return sys_writefd((int)r->rdi, (const char *)r->rsi, r->rdx);
   case 2:
-    return sys_openat(0, (const char *)r->rdi, (int)r->rsi, (int)r->rdx);
+    return sys_openat(AT_FDCWD, (const char *)r->rdi, (int)r->rsi, (int)r->rdx);
   case 3:
     return sys_closefd((int)r->rdi);
   case 4:
