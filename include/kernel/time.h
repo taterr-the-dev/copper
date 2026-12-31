@@ -14,5 +14,7 @@
 
 void clock_init(void);
 uint64_t rtc_read_unix(void);
+uint64_t clock_monotonic_ns(void);
+uint64_t clock_realtime_ns(void);
 
 #endif

@@ -18,6 +18,28 @@ struct fdent {
   int dir_idx;
   int flags;
   struct flock_state *flock;
+  int tcp_pcb;
+  int sock_bound;
+  int sock_listening;
+  int sock_connected;
+  uint32_t sock_peer_ip;
+  uint16_t sock_peer_port;
+  int sock_error;
+  uint64_t sock_rcvtimeo_ns;
+  uint64_t sock_sndtimeo_ns;
+  int sock_reuseaddr;
+  int sock_broadcast;
+  int sock_keepalive;
+  int sock_tcp_nodelay;
+  int sock_tcp_fastopen;
+  int sock_recvttl;
+  int sock_timestamp;
+  int sock_rcvbuf;
+  int sock_sndbuf;
+  int sock_ip_ttl;
+  int sock_ip_tos;
+  int sock_shut_rd;
+  int sock_shut_wr;
 };
 
 extern struct fdent fdtables[MAX_PROCS][MAXFD];

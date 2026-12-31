@@ -4,19 +4,22 @@
 #include <kernel/string.h>
 #include <kernel/types.h>
 #include <kernel/spinlock.h>
+#include <kernel/time.h>
 
 #ifdef CONFIG_NET
 extern void put_u64(uint64_t v);
-uint32_t my_ip = 0x0F02000A;
-uint32_t my_mask = 0x00FFFFFF;
-uint32_t my_gw = 0x0202000A;
+uint32_t my_ip = 0;
+uint32_t my_mask = 0;
+uint32_t my_gw = 0;
 uint8_t my_mac[6];
+void net_poll_rx(void);
 
 struct udp_packet {
   uint32_t src_ip;
   uint16_t src_port;
   uint16_t dst_port;
   int len;
+  uint64_t rx_time_ns;
   uint8_t data[1500];
   struct udp_packet *next;
   int in_use;
@@ -30,6 +33,7 @@ struct icmp_packet {
   uint16_t id;
   uint8_t ttl;
   int len;
+  uint64_t rx_time_ns;
   uint8_t data[1500];
   struct icmp_packet *next;
   int in_use;
@@ -148,15 +152,13 @@ int arp_resolve_nonblock(uint32_t ip, uint8_t *out_mac) {
 }
 
 int arp_resolve(uint32_t ip, uint8_t *out_mac) {
-  extern void e1000_poll_rx(void);
-
   if (arp_lookup(ip, out_mac) == 0)
     return 0;
 
   for (int attempt = 0; attempt < 3; attempt++) {
     arp_request(ip);
     for (int wait = 0; wait < 10000; wait++) {
-      e1000_poll_rx();
+      net_poll_rx();
       if (arp_lookup(ip, out_mac) == 0)
         return 0;
     }
@@ -247,6 +249,7 @@ void netif_rx_packet(uint8_t *pkt, int len) {
       p->src_port = src_port;
       p->dst_port = dst_port;
       p->len = payload_len;
+      p->rx_time_ns = clock_realtime_ns();
       memcpy(p->data, payload, payload_len);
       p->next = NULL;
 
@@ -306,6 +309,7 @@ void netif_rx_packet(uint8_t *pkt, int len) {
           p->id = id;
           p->ttl = pkt[22];
           p->len = icmp_len;
+          p->rx_time_ns = clock_realtime_ns();
           memcpy(p->data, icmp, icmp_len);
           p->next = NULL;
           if (!icmp_queue_head)
@@ -428,14 +432,25 @@ int net_send_icmp(uint32_t dst_ip, uint8_t *data, int len) {
   return len;
 }
 
-struct udp_packet *net_recv_udp(uint16_t port) {
+static int udp_packet_matches(struct udp_packet *p, uint16_t port,
+                              uint32_t peer_ip, uint16_t peer_port,
+                              int connected) {
+  if (p->dst_port != port)
+    return 0;
+  if (connected && (p->src_ip != peer_ip || p->src_port != peer_port))
+    return 0;
+  return 1;
+}
+
+struct udp_packet *net_recv_udp_peer(uint16_t port, uint32_t peer_ip,
+                                     uint16_t peer_port, int connected) {
   struct udp_packet *prev = NULL;
   uint64_t flags;
   spin_lock_irqsave(&udp_lock, &flags);
   struct udp_packet *curr = udp_queue_head;
 
   while (curr) {
-    if (curr->dst_port == port) {
+    if (udp_packet_matches(curr, port, peer_ip, peer_port, connected)) {
       if (prev) {
         prev->next = curr->next;
       } else {
@@ -453,18 +468,27 @@ struct udp_packet *net_recv_udp(uint16_t port) {
   return curr;
 }
 
-int net_udp_pending(uint16_t port) {
+struct udp_packet *net_recv_udp(uint16_t port) {
+  return net_recv_udp_peer(port, 0, 0, 0);
+}
+
+int net_udp_pending_peer(uint16_t port, uint32_t peer_ip,
+                         uint16_t peer_port, int connected) {
   uint64_t flags;
   int found = 0;
   spin_lock_irqsave(&udp_lock, &flags);
   for (struct udp_packet *p = udp_queue_head; p; p = p->next) {
-    if (p->dst_port == port) {
+    if (udp_packet_matches(p, port, peer_ip, peer_port, connected)) {
       found = 1;
       break;
     }
   }
   spin_unlock_irqrestore(&udp_lock, flags);
   return found;
+}
+
+int net_udp_pending(uint16_t port) {
+  return net_udp_pending_peer(port, 0, 0, 0);
 }
 
 void net_free_udp(struct udp_packet *p) {
@@ -477,14 +501,24 @@ void net_free_udp(struct udp_packet *p) {
   spin_unlock_irqrestore(&udp_lock, flags);
 }
 
-struct icmp_packet *net_recv_icmp(uint16_t id) {
+static int icmp_packet_matches(struct icmp_packet *p, uint16_t id,
+                               uint32_t peer_ip, int connected) {
+  if (p->id != id)
+    return 0;
+  if (connected && p->src_ip != peer_ip)
+    return 0;
+  return 1;
+}
+
+struct icmp_packet *net_recv_icmp_peer(uint16_t id, uint32_t peer_ip,
+                                       int connected) {
   struct icmp_packet *prev = NULL;
   uint64_t flags;
   spin_lock_irqsave(&icmp_lock, &flags);
   struct icmp_packet *curr = icmp_queue_head;
 
   while (curr) {
-    if (curr->id == id) {
+    if (icmp_packet_matches(curr, id, peer_ip, connected)) {
       if (prev) {
         prev->next = curr->next;
       } else {
@@ -502,18 +536,26 @@ struct icmp_packet *net_recv_icmp(uint16_t id) {
   return curr;
 }
 
-int net_icmp_pending(uint16_t id) {
+struct icmp_packet *net_recv_icmp(uint16_t id) {
+  return net_recv_icmp_peer(id, 0, 0);
+}
+
+int net_icmp_pending_peer(uint16_t id, uint32_t peer_ip, int connected) {
   uint64_t flags;
   int found = 0;
   spin_lock_irqsave(&icmp_lock, &flags);
   for (struct icmp_packet *p = icmp_queue_head; p; p = p->next) {
-    if (p->id == id) {
+    if (icmp_packet_matches(p, id, peer_ip, connected)) {
       found = 1;
       break;
     }
   }
   spin_unlock_irqrestore(&icmp_lock, flags);
   return found;
+}
+
+int net_icmp_pending(uint16_t id) {
+  return net_icmp_pending_peer(id, 0, 0);
 }
 
 void net_free_icmp(struct icmp_packet *p) {
@@ -524,6 +566,61 @@ void net_free_icmp(struct icmp_packet *p) {
   p->in_use = 0;
   p->next = NULL;
   spin_unlock_irqrestore(&icmp_lock, flags);
+}
+
+static uint32_t net_parse_u32(const char *s) {
+  if (!s)
+    return 0;
+  uint32_t base = 10;
+  if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+    base = 16;
+    s += 2;
+  }
+  uint32_t v = 0;
+  for (; *s; s++) {
+    uint32_t d;
+    if (*s >= '0' && *s <= '9')
+      d = (uint32_t)(*s - '0');
+    else if (base == 16 && *s >= 'a' && *s <= 'f')
+      d = (uint32_t)(*s - 'a' + 10);
+    else if (base == 16 && *s >= 'A' && *s <= 'F')
+      d = (uint32_t)(*s - 'A' + 10);
+    else
+      break;
+    v = v * base + d;
+  }
+  return v;
+}
+
+static uint32_t net_parse_ipv4(const char *s) {
+  if (!s)
+    return 0;
+  uint32_t v = 0;
+  const char *p = s;
+  int dots = 0;
+  for (const char *q = s; *q; q++)
+    if (*q == '.')
+      dots++;
+  if (dots == 3) {
+    uint32_t parts[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 4; i++) {
+      uint32_t part = 0;
+      while (*p >= '0' && *p <= '9') {
+        part = part * 10 + (uint32_t)(*p - '0');
+        p++;
+      }
+      parts[i] = part;
+      if (i < 3) {
+        if (*p != '.')
+          return 0;
+        p++;
+      }
+    }
+    return parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24);
+  }
+  v = net_parse_u32(s);
+  return ((v & 0x000000FFU) << 24) | ((v & 0x0000FF00U) << 8) |
+         ((v & 0x00FF0000U) >> 8) | ((v & 0xFF000000U) >> 24);
 }
 
 void net_init() {
@@ -539,6 +636,18 @@ void net_init() {
     memcpy(my_mac, mac_addr, 6);
   }
 
+#ifdef CONFIG_NET_IP_ADDR
+  my_ip = net_parse_ipv4(CONFIG_NET_IP_ADDR);
+#endif
+#ifdef CONFIG_NET_SUBNET_MASK
+  my_mask = net_parse_ipv4(CONFIG_NET_SUBNET_MASK);
+#endif
+#ifdef CONFIG_NET_GATEWAY
+  my_gw = net_parse_ipv4(CONFIG_NET_GATEWAY);
+#endif
+  if (!my_mask)
+    my_mask = 0x00FFFFFF;
+
   con_puts("[NET] Stack initialized. IP: ");
   put_u64(my_ip & 0xFF);
   con_puts(".");
@@ -548,12 +657,11 @@ void net_init() {
   con_puts(".");
   put_u64((my_ip >> 24) & 0xFF);
   con_puts("\n");
-
-  (void)my_mask;
-  (void)my_gw;
 }
 
 void net_set_ip(uint32_t ip) { my_ip = ip; }
+void net_set_mask(uint32_t mask) { my_mask = mask; }
+void net_set_gw(uint32_t gw) { my_gw = gw; }
 
 void net_poll_rx(void) {
 #ifdef CONFIG_NET_E1000
@@ -567,7 +675,9 @@ void net_poll_rx(void) {
 
 #ifdef CONFIG_NET_RTL8139
   extern int rtl8139_is_active(void);
+  extern void rtl8139_poll_rx(void);
   if (rtl8139_is_active()) {
+    rtl8139_poll_rx();
     return;
   }
 #endif

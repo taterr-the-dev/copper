@@ -1,6 +1,7 @@
 #include <autoconf.h>
 #include <kernel/console.h>
 #include <kernel/interrupts.h>
+#include <kernel/spinlock.h>
 #include <kernel/io.h>
 #include <kernel/pmm.h>
 #include <kernel/string.h>
@@ -18,7 +19,7 @@ static uint32_t rx_phys_addr = 0;
 static uint32_t tx_phys_addr = 0;
 static uint32_t rx_read_ptr = 0;
 
-static void rtl8139_irq() {
+static void rtl8139_rx_process(void) {
   if (!io_base)
     return;
   uint16_t status = inw(io_base + 0x3E);
@@ -41,6 +42,14 @@ static void rtl8139_irq() {
       outw(io_base + 0x38, rx_read_ptr - 16);
     }
   }
+}
+
+static void rtl8139_irq() { rtl8139_rx_process(); }
+
+void rtl8139_poll_rx(void) {
+  uint64_t flags = irq_save();
+  rtl8139_rx_process();
+  irq_restore(flags);
 }
 
 void rtl8139_init() {

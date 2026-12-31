@@ -79,14 +79,18 @@ extern int64_t sys_recvfrom(int, void *, size_t, int, void *, int *);
 extern int64_t sys_sendmsg(int, const void *, int);
 extern int64_t sys_recvmsg(int, void *, int);
 extern int64_t sys_getsockname(int, void *, int *);
+extern int64_t sys_getpeername(int, void *, int *);
 extern int64_t sys_getsockopt(int, int, int, void *, int *);
 extern int64_t sys_connect(int, const void *, int);
 extern int64_t sys_listen(int, int);
 extern int64_t sys_accept(int, void *, int *);
+extern int64_t sys_accept4(int, void *, int *, int);
 extern int64_t sys_tcp_read(int, void *, size_t);
 extern int64_t sys_tcp_write(int, const void *, size_t);
-extern int net_udp_pending(uint16_t port);
-extern int net_icmp_pending(uint16_t id);
+extern int64_t sys_shutdown(int, int);
+extern int net_socket_readable(int fd);
+extern int net_socket_writable(int fd);
+extern void net_poll_rx(void);
 extern int tcp_get_pcb(int fd);
 extern int tcp_readable(int pcb_idx);
 extern int tcp_writable(int pcb_idx);
@@ -1388,9 +1392,9 @@ static int64_t sys_readfd(int fd, void *b, size_t n) {
   }
 
 #ifdef CONFIG_NET
-  if (strncmp(path, "/net/tcp/", 9) == 0) {
+  if (strncmp(path, "/net/", 5) == 0) {
     spin_unlock_irqrestore(fd_lock_of(pid), flags);
-    return sys_tcp_read(fd, b, n);
+    return sys_recvfrom(fd, b, n, 0, NULL, NULL);
   }
 #endif
   size_t chunk = n > 65536 ? 65536 : n;
@@ -1480,9 +1484,11 @@ static int64_t sys_writefd(int fd, const char *b, size_t n) {
     }
 
 #ifdef CONFIG_NET
-    if (strncmp(path, "/net/tcp/", 9) == 0) {
+    if (strncmp(path, "/net/", 5) == 0) {
       spin_unlock_irqrestore(fd_lock_of(pid), flags);
-      return sys_tcp_write(fd, b, n);
+      if (strncmp(path, "/net/tcp/", 9) == 0)
+        return sys_tcp_write(fd, b, n);
+      return sys_sendto(fd, b, n, 0, NULL, 0);
     }
 #endif
     size_t chunk = n > 65536 ? 65536 : n;
@@ -1572,6 +1578,12 @@ void cleanup_process_fds(int pid) {
           pb->write_closed = 1;
       }
     }
+#ifdef CONFIG_NET
+    if (strncmp(e.path, "/net/tcp/", 9) == 0 && e.tcp_pcb >= 0) {
+      extern void tcp_close(int);
+      tcp_close(e.tcp_pcb);
+    }
+#endif
     vfs_close(&e.f);
   }
   fcntl_release_owner(pid);
@@ -1598,12 +1610,9 @@ static void fd_close_entry(int tgid, int fd, struct fdent *e) {
     }
   }
 #ifdef CONFIG_NET
-  if (strncmp(e->path, "/net/tcp/", 9) == 0) {
+  if (strncmp(e->path, "/net/tcp/", 9) == 0 && e->tcp_pcb >= 0) {
     extern void tcp_close(int);
-    extern int tcp_get_pcb(int);
-    int pcb = tcp_get_pcb(fd);
-    if (pcb >= 0)
-      tcp_close(pcb);
+    tcp_close(e->tcp_pcb);
   }
 #endif
   if (strcmp(e->path, "/epoll") == 0)
@@ -2468,6 +2477,8 @@ static uint64_t now_ns(void) {
 #endif
 }
 
+uint64_t clock_monotonic_ns(void) { return now_ns(); }
+
 static uint64_t realtime_offset_ns;
 static int realtime_ready;
 
@@ -2489,6 +2500,8 @@ static uint64_t realtime_ns(void) {
     clock_init();
   return realtime_offset_ns + now_ns();
 }
+
+uint64_t clock_realtime_ns(void) { return realtime_ns(); }
 
 static int64_t sys_gettimeofday(struct timeval *tv, void *tz) {
   (void)tz;
@@ -3148,6 +3161,44 @@ static int64_t sys_getcwd(char *buf, size_t size) {
 #define TIOCSPTLCK   0x40045431
 #define FIONREAD     0x541B
 
+struct kernel_sockaddr_in {
+  uint16_t family;
+  uint16_t port;
+  uint32_t addr;
+  uint8_t zero[8];
+};
+
+struct kernel_ifreq {
+  char name[16];
+  uint16_t family;
+  uint16_t port;
+  uint32_t addr;
+  uint8_t zero[16];
+};
+
+struct kernel_rtentry {
+  uint64_t pad1;
+  struct kernel_sockaddr_in dst;
+  struct kernel_sockaddr_in gateway;
+  struct kernel_sockaddr_in genmask;
+  uint16_t flags;
+  int16_t pad2;
+  uint64_t pad3;
+  void *pad4;
+  int16_t metric;
+  uint16_t pad5;
+  void *dev;
+  uint64_t mtu;
+  uint64_t window;
+  uint16_t irtt;
+};
+
+static void ifreq_fill_addr(struct kernel_ifreq *ifr, uint32_t addr) {
+  ifr->family = 2;
+  ifr->port = 0;
+  ifr->addr = addr;
+}
+
 static int64_t sys_ioctl(int fd, unsigned long req, void *arg) {
   if (fd < 0 || fd >= MAXFD)
     return -EBADF;
@@ -3218,23 +3269,88 @@ static int64_t sys_ioctl(int fd, unsigned long req, void *arg) {
     }
   }
 #ifdef CONFIG_NET
-  if (req == 0x8916) {
-    struct ifreq_net {
-      char name[16];
-      struct {
-        uint16_t family;
-        uint16_t port;
-        uint32_t addr;
-        uint8_t zero[8];
-      } addr;
-    } *ifr = arg;
-
-    if (ifr && access_ok(ifr, sizeof(*ifr))) {
-      extern void net_set_ip(uint32_t);
-      net_set_ip(ifr->addr.addr);
+  extern uint32_t my_mask;
+  extern uint32_t my_gw;
+  extern uint8_t my_mac[6];
+  extern uint32_t my_ip;
+  extern void net_set_ip(uint32_t);
+  extern void net_set_mask(uint32_t);
+  extern void net_set_gw(uint32_t);
+  if (req == 0x8915 || req == 0x8916 || req == 0x8917 ||
+      req == 0x8918 || req == 0x8919 || req == 0x891a ||
+      req == 0x891b || req == 0x891c || req == 0x8913 ||
+      req == 0x8914 || req == 0x8921 || req == 0x8927 ||
+      req == 0x8933) {
+    struct kernel_ifreq *ifr = arg;
+    if (!ifr || !access_ok(ifr, sizeof(*ifr)))
+      return -EFAULT;
+    switch (req) {
+    case 0x8915:
+      ifreq_fill_addr(ifr, my_ip);
+      return 0;
+    case 0x8916:
+      if (ifr->family != 0 && ifr->family != 2)
+        return -EAFNOSUPPORT;
+      net_set_ip(ifr->addr);
+      return 0;
+    case 0x8917:
+      ifreq_fill_addr(ifr, my_gw);
+      return 0;
+    case 0x8918:
+      if (ifr->family != 0 && ifr->family != 2)
+        return -EAFNOSUPPORT;
+      net_set_gw(ifr->addr);
+      return 0;
+    case 0x8919:
+      ifreq_fill_addr(ifr, my_ip | ~my_mask);
+      return 0;
+    case 0x891a:
+      return 0;
+    case 0x891b:
+      ifreq_fill_addr(ifr, my_mask);
+      return 0;
+    case 0x891c:
+      if (ifr->family != 0 && ifr->family != 2)
+        return -EAFNOSUPPORT;
+      net_set_mask(ifr->addr);
+      return 0;
+    case 0x8913:
+      ifr->family = 0x1043;
+      ifr->port = 0;
+      ifr->addr = 0;
+      return 0;
+    case 0x8914:
+      return 0;
+    case 0x8921:
+      ifr->family = 1500;
+      ifr->port = 0;
+      return 0;
+    case 0x8927:
+      ifr->family = 1;
+      memcpy(&ifr->port, my_mac, 6);
+      return 0;
+    case 0x8933:
+      ifr->family = 1;
+      ifr->port = 0;
       return 0;
     }
-    return -EFAULT;
+  }
+  if (req == 0x890b || req == 0x890c) {
+    struct kernel_rtentry *rt = arg;
+    if (!rt || !access_ok(rt, sizeof(*rt)))
+      return -EFAULT;
+    if (req == 0x890b) {
+      if ((rt->flags & 0x0002) && rt->dst.addr == 0 &&
+          rt->genmask.addr == 0) {
+        net_set_gw(rt->gateway.addr);
+      }
+      return 0;
+    }
+    if ((rt->flags & 0x0002) && rt->dst.addr == 0 &&
+        rt->genmask.addr == 0 && rt->gateway.addr == my_gw) {
+      net_set_gw(0);
+    }
+    return 0;
   }
 #endif
   return -ENOTTY;
@@ -3519,16 +3635,6 @@ struct kfdset {
   uint64_t bits[KFD_SET_SIZE / 8];
 };
 
-static int fd_net_port(const char *path, const char *prefix) {
-  const char *p = path + strlen(prefix);
-  int port = 0;
-  while (*p >= '0' && *p <= '9') {
-    port = port * 10 + (*p - '0');
-    p++;
-  }
-  return port;
-}
-
 static int fd_readable(int fd) {
   if (fd < 0 || fd >= MAXFD)
     return 0;
@@ -3558,16 +3664,8 @@ static int fd_readable(int fd) {
   if (strcmp(path, "/pipe/write") == 0)
     return 0;
 #ifdef CONFIG_NET
-  if (strncmp(path, "/net/udp/", 9) == 0)
-    return net_udp_pending((uint16_t)fd_net_port(path, "/net/udp/"));
-  if (strncmp(path, "/net/icmp/", 10) == 0)
-    return net_icmp_pending((uint16_t)fd_net_port(path, "/net/icmp/"));
-  if (strncmp(path, "/net/tcp/", 9) == 0) {
-    int pcb = tcp_get_pcb(fd);
-    if (pcb < 0)
-      return 0;
-    return tcp_readable(pcb);
-  }
+  if (strncmp(path, "/net/", 5) == 0)
+    return net_socket_readable(fd);
 #endif
   return 1;
 }
@@ -3601,16 +3699,8 @@ static int fd_writable(int fd) {
     return pb->count < 4096;
   }
 #ifdef CONFIG_NET
-  if (strncmp(path, "/net/udp/", 9) == 0)
-    return 1;
-  if (strncmp(path, "/net/icmp/", 10) == 0)
-    return 1;
-  if (strncmp(path, "/net/tcp/", 9) == 0) {
-    int pcb = tcp_get_pcb(fd);
-    if (pcb < 0)
-      return 0;
-    return tcp_writable(pcb);
-  }
+  if (strncmp(path, "/net/", 5) == 0)
+    return net_socket_writable(fd);
 #endif
   return 1;
 }
@@ -3643,6 +3733,9 @@ static int64_t poll_common(struct pollfd *fds, unsigned int nfds,
   }
   uint64_t start = now_ns();
   for (;;) {
+#ifdef CONFIG_NET
+    net_poll_rx();
+#endif
     int ready = 0;
     for (unsigned int i = 0; i < nfds; i++) {
       short rev = 0;
@@ -3652,12 +3745,12 @@ static int64_t poll_common(struct pollfd *fds, unsigned int nfds,
       if (rev)
         ready++;
     }
-    if (ready || !has_deadline)
+    if (ready)
       return ready;
     if (current &&
         __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE))
       return -EINTR;
-    if (now_ns() - start >= (uint64_t)timeout_ns)
+    if (has_deadline && now_ns() - start >= (uint64_t)timeout_ns)
       return 0;
     yield();
   }
@@ -3839,6 +3932,9 @@ static int64_t epoll_wait_common(int epfd, struct epoll_event *events,
     return -EFAULT;
   uint64_t start = now_ns();
   for (;;) {
+#ifdef CONFIG_NET
+    net_poll_rx();
+#endif
     int ready = 0;
     for (int i = 0; i < MAX_EPOLL_ENTRIES && ready < maxevents; i++) {
       struct epoll_entry *en = &ep->entries[i];
@@ -3860,12 +3956,12 @@ static int64_t epoll_wait_common(int epfd, struct epoll_event *events,
       events[ready].data = en->data;
       ready++;
     }
-    if (ready || !has_deadline)
+    if (ready)
       return ready;
     if (current &&
         __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE))
       return -EINTR;
-    if (now_ns() - start >= (uint64_t)timeout_ns)
+    if (has_deadline && now_ns() - start >= (uint64_t)timeout_ns)
       return 0;
     yield();
   }
@@ -3879,8 +3975,18 @@ static int64_t sys_epoll_wait(int epfd, struct epoll_event *events,
 }
 
 static int64_t sys_epoll_pwait(int epfd, struct epoll_event *events,
-                               int maxevents, const struct timespec *timeout,
+                               int maxevents, int timeout,
                                const void *sigmask, size_t sigsetsize) {
+  (void)sigmask;
+  (void)sigsetsize;
+  int has_deadline = timeout >= 0;
+  int64_t ns = has_deadline ? (int64_t)timeout * 1000000LL : 0;
+  return epoll_wait_common(epfd, events, maxevents, ns, has_deadline);
+}
+
+static int64_t sys_epoll_pwait2(int epfd, struct epoll_event *events,
+                                int maxevents, const struct timespec *timeout,
+                                const void *sigmask, size_t sigsetsize) {
   (void)sigmask;
   (void)sigsetsize;
   int has_deadline = 0;
@@ -3909,6 +4015,9 @@ static int64_t select_common(int nfds, struct kfdset *r, struct kfdset *w,
     orig_w = *w;
   uint64_t start = now_ns();
   for (;;) {
+#ifdef CONFIG_NET
+    net_poll_rx();
+#endif
     int ready = 0;
     if (r)
       *r = orig_r;
@@ -3930,12 +4039,12 @@ static int64_t select_common(int nfds, struct kfdset *r, struct kfdset *w,
     }
     if (e)
       memset(e->bits, 0, sizeof(e->bits));
-    if (ready || !has_deadline)
+    if (ready)
       return ready;
     if (current &&
         __atomic_load_n(&current->sig_pending, __ATOMIC_ACQUIRE))
       return -EINTR;
-    if (now_ns() - start >= (uint64_t)timeout_ns)
+    if (has_deadline && now_ns() - start >= (uint64_t)timeout_ns)
       return 0;
     yield();
   }
@@ -4179,12 +4288,12 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
                          (struct epoll_event *)r->r10);
   case 281:
     return sys_epoll_pwait((int)r->rdi, (struct epoll_event *)r->rsi,
-                           (int)r->rdx, (const struct timespec *)r->r10,
+                           (int)r->rdx, (int)r->r10,
                            (const void *)r->r8, (size_t)r->r9);
   case 441:
-    return sys_epoll_pwait((int)r->rdi, (struct epoll_event *)r->rsi,
-                           (int)r->rdx, (const struct timespec *)r->r10,
-                           NULL, 0);
+    return sys_epoll_pwait2((int)r->rdi, (struct epoll_event *)r->rsi,
+                            (int)r->rdx, (const struct timespec *)r->r10,
+                            (const void *)r->r8, (size_t)r->r9);
   case 229:
     return 0;
   case 235:
@@ -4260,13 +4369,15 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
   case 47:
     return sys_recvmsg((int)r->rdi, (void *)r->rsi, (int)r->rdx);
   case 48:
-    return sys_faccessat((int)r->rdi, (const char *)r->rsi, (int)r->rdx, (int)r->r10);
+    return sys_shutdown((int)r->rdi, (int)r->rsi);
   case 49:
     return sys_bind((int)r->rdi, (const void *)r->rsi, (int)r->rdx);
   case 50:
     return sys_listen((int)r->rdi, (int)r->rsi);
   case 51:
     return sys_getsockname((int)r->rdi, (void *)r->rsi, (int *)r->rdx);
+  case 52:
+    return sys_getpeername((int)r->rdi, (void *)r->rsi, (int *)r->rdx);
   case 54:
     return sys_setsockopt((int)r->rdi, (int)r->rsi, (int)r->rdx,
                           (const void *)r->r10, (int)r->r8);
@@ -4274,7 +4385,8 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_getsockopt((int)r->rdi, (int)r->rsi, (int)r->rdx,
                           (void *)r->r10, (int *)r->r8);
   case 288:
-    return sys_accept((int)r->rdi, (void *)r->rsi, (int *)r->rdx);
+    return sys_accept4((int)r->rdi, (void *)r->rsi, (int *)r->rdx,
+                       (int)r->r10);
   case 59: {
     int rc = execve((const char *)r->rdi, (char *const *)r->rsi,
                     (char *const *)r->rdx);

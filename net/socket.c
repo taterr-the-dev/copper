@@ -7,6 +7,7 @@
 #include <kernel/syscall.h>
 #include <kernel/types.h>
 #include <kernel/fd.h>
+#include <kernel/time.h>
 
 #ifdef CONFIG_NET
 
@@ -16,18 +17,22 @@ extern int net_send_icmp(uint32_t dst_ip, uint8_t *data, int len);
 extern uint32_t my_ip;
 extern void yield(void);
 extern void put_u64(uint64_t v);
+extern void net_poll_rx(void);
 
 struct udp_packet {
   uint32_t src_ip;
   uint16_t src_port;
   uint16_t dst_port;
   int len;
+  uint64_t rx_time_ns;
   uint8_t data[1500];
   struct udp_packet *next;
   int in_use;
 };
-extern struct udp_packet *net_recv_udp(uint16_t port);
-extern int net_udp_pending(uint16_t port);
+extern struct udp_packet *net_recv_udp_peer(uint16_t port, uint32_t peer_ip,
+                                            uint16_t peer_port, int connected);
+extern int net_udp_pending_peer(uint16_t port, uint32_t peer_ip,
+                                uint16_t peer_port, int connected);
 extern void net_free_udp(struct udp_packet *p);
 
 struct icmp_packet {
@@ -35,12 +40,14 @@ struct icmp_packet {
   uint16_t id;
   uint8_t ttl;
   int len;
+  uint64_t rx_time_ns;
   uint8_t data[1500];
   struct icmp_packet *next;
   int in_use;
 };
-extern struct icmp_packet *net_recv_icmp(uint16_t id);
-extern int net_icmp_pending(uint16_t id);
+extern struct icmp_packet *net_recv_icmp_peer(uint16_t id, uint32_t peer_ip,
+                                              int connected);
+extern int net_icmp_pending_peer(uint16_t id, uint32_t peer_ip, int connected);
 extern void net_free_icmp(struct icmp_packet *p);
 
 struct sockaddr_in {
@@ -63,16 +70,82 @@ struct msghdr {
 #define MSG_DONTWAIT 0x40
 #define MSG_ERRQUEUE 0x2000
 
+#define SOCK_STREAM 1
+#define SOCK_DGRAM 2
+#define SOCK_RAW 3
+#define SOCK_NONBLOCK 0x800
+#define SOCK_CLOEXEC 0x80000
+
+#define SOL_SOCKET 1
+#define SO_REUSEADDR 2
+#define SO_TYPE 3
+#define SO_ERROR 4
+#define SO_BROADCAST 6
+#define SO_SNDBUF 7
+#define SO_RCVBUF 8
+#define SO_KEEPALIVE 9
+#define SO_RCVTIMEO 20
+#define SO_TIMESTAMP 29
+#define SO_TIMESTAMP_NEW 63
+#define SO_SNDTIMEO 21
+#define SO_ACCEPTCONN 30
+#define SCM_TIMESTAMP 29
+#define SO_PROTOCOL 38
+#define SO_DOMAIN 39
+#define SO_RCVTIMEO_NEW 66
+#define SO_SNDTIMEO_NEW 67
+
+#define IPPROTO_IP 0
+#define IPPROTO_ICMP 1
+#define IPPROTO_TCP 6
+#define IPPROTO_UDP 17
+#define IP_RETOPTS 7
+#define IP_TOS 1
+#define IP_TTL 2
+#define IP_RECVTTL 12
+#define TCP_NODELAY 1
+#define TCP_FASTOPEN 23
+#define TCP_FASTOPEN_CONNECT 30
+
 extern struct fdent *fdtable_of(void);
 
 extern int tcp_listen(uint16_t port);
 extern int tcp_accept(int pcb_idx);
 extern int tcp_read(int pcb_idx, void *buf, int len);
+extern int tcp_read_ex(int pcb_idx, void *buf, int len, int nonblock,
+                       uint64_t deadline_ns);
 extern int tcp_write(int pcb_idx, void *buf, int len);
+extern int tcp_shutdown(int pcb_idx, int how);
+extern int tcp_local_port(int pcb_idx);
+extern int tcp_peer(int pcb_idx, uint32_t *ip, uint16_t *port);
+extern int tcp_readable(int pcb_idx);
+extern int tcp_writable(int pcb_idx);
+extern void tcp_close(int pcb_idx);
 
-static int tcp_pcbs[64];
-static int ip_recvttl[64];
 static uint32_t icmp_next_id;
+static uint32_t ephemeral_next = 49152;
+
+struct sock_snap {
+  int kind;
+  int port;
+  int nonblock;
+  int connected;
+  uint32_t peer_ip;
+  uint16_t peer_port;
+  uint64_t rcvtimeo_ns;
+  int recvttl;
+  int timestamp;
+  int shut_rd;
+  int shut_wr;
+  int pcb;
+};
+
+struct recv_result {
+  uint32_t src_ip;
+  uint16_t src_port;
+  uint8_t ttl;
+  uint64_t timestamp_ns;
+};
 
 static uint16_t icmp_new_id(void) {
   uint32_t n = __atomic_fetch_add(&icmp_next_id, 1, __ATOMIC_RELAXED);
@@ -103,7 +176,11 @@ static void fill_sockaddr(struct sockaddr_in *sa, uint32_t ip, uint16_t port) {
 }
 
 static void fill_msghdr_name(struct msghdr *msg, uint32_t ip, uint16_t port) {
-  if (msg->msg_name && msg->msg_namelen > 0) {
+  if (!msg->msg_name) {
+    msg->msg_namelen = 0;
+    return;
+  }
+  if (msg->msg_namelen > 0) {
     struct sockaddr_in sa;
     fill_sockaddr(&sa, ip, port);
     int n = msg->msg_namelen < (int)sizeof(sa) ? msg->msg_namelen
@@ -113,10 +190,14 @@ static void fill_msghdr_name(struct msghdr *msg, uint32_t ip, uint16_t port) {
   msg->msg_namelen = (int)sizeof(struct sockaddr_in);
 }
 
-int tcp_get_pcb(int fd) {
-  if (fd >= 0 && fd < 64)
-    return tcp_pcbs[fd];
-  return -1;
+static int path_kind(const char *path) {
+  if (strncmp(path, "/net/udp/", 9) == 0)
+    return 1;
+  if (strncmp(path, "/net/icmp/", 10) == 0)
+    return 2;
+  if (strncmp(path, "/net/tcp/", 9) == 0)
+    return 3;
+  return 0;
 }
 
 static void port_to_str(char *buf, int port) {
@@ -146,41 +227,308 @@ static int str_to_port(const char *s) {
   return val;
 }
 
-int64_t sys_setsockopt(int fd, int level, int optname, const void *optval,
-                       int optlen) {
-  if (fd >= 0 && fd < 64 && level == 0 && optname == 12 &&
-      optval && optlen >= (int)sizeof(int)) {
-    int v;
-    memcpy(&v, optval, sizeof(int));
-    ip_recvttl[fd] = v != 0;
+static int fd_snap(int fd, struct sock_snap *s) {
+  if (fd < 0 || fd >= MAXFD)
+    return -EBADF;
+  int tgid = current ? current->tgid : 0;
+  struct fdent *fdt = fdtable_of();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(tgid), &flags);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+    return -EBADF;
+  }
+  int kind = path_kind(fdt[fd].path);
+  if (!kind) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+    return -ENOTSOCK;
+  }
+  memset(s, 0, sizeof(*s));
+  s->kind = kind;
+  if (kind == 1)
+    s->port = str_to_port(fdt[fd].path + 9);
+  else if (kind == 2)
+    s->port = str_to_port(fdt[fd].path + 10);
+  else
+    s->port = str_to_port(fdt[fd].path + 9);
+  s->nonblock = (fdt[fd].flags & O_NONBLOCK) != 0;
+  s->connected = fdt[fd].sock_connected;
+  s->peer_ip = fdt[fd].sock_peer_ip;
+  s->peer_port = fdt[fd].sock_peer_port;
+  s->rcvtimeo_ns = fdt[fd].sock_rcvtimeo_ns;
+  s->recvttl = fdt[fd].sock_recvttl;
+  s->timestamp = fdt[fd].sock_timestamp;
+  s->shut_rd = fdt[fd].sock_shut_rd;
+  s->shut_wr = fdt[fd].sock_shut_wr;
+  s->pcb = fdt[fd].tcp_pcb;
+  spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+  return 0;
+}
+
+static void sock_init_entry(struct fdent *e, int flags) {
+  memset(e, 0, sizeof(*e));
+  e->used = 1;
+  e->flags = flags;
+  e->tcp_pcb = -1;
+  e->sock_rcvbuf = 65536;
+  e->sock_sndbuf = 65536;
+  e->sock_ip_ttl = 64;
+}
+
+static int port_in_use_locked(struct fdent *fdt, const char *prefix,
+                              uint16_t port) {
+  char cand[32];
+  size_t plen = strlen(prefix);
+  strcpy(cand, prefix);
+  port_to_str(cand + plen, port);
+  for (int i = 0; i < MAXFD; i++) {
+    if (fdt[i].used && strcmp(fdt[i].path, cand) == 0)
+      return 1;
   }
   return 0;
+}
+
+static uint16_t alloc_ephemeral_locked(struct fdent *fdt, int kind) {
+  const char *prefix = kind == 3 ? "/net/tcp/" : "/net/udp/";
+  for (int tries = 0; tries < 16384; tries++) {
+    uint32_t p = __atomic_fetch_add(&ephemeral_next, 1, __ATOMIC_RELAXED);
+    if (p < 49152 || p > 65535)
+      p = 49152 + (p % 16384);
+    if (!port_in_use_locked(fdt, prefix, (uint16_t)p))
+      return (uint16_t)p;
+  }
+  return 0;
+}
+
+static void update_port_path(struct fdent *e, int kind, uint16_t port) {
+  const char *prefix = kind == 1 ? "/net/udp/"
+                      : kind == 2 ? "/net/icmp/"
+                                  : "/net/tcp/";
+  memset(e->path, 0, sizeof(e->path));
+  strcpy(e->path, prefix);
+  port_to_str(e->path + strlen(prefix), port);
+}
+
+int tcp_get_pcb(int fd) {
+  if (fd < 0 || fd >= MAXFD)
+    return -1;
+  struct fdent *fdt = fdtable_of();
+  if (!fdt[fd].used || path_kind(fdt[fd].path) != 3)
+    return -1;
+  return fdt[fd].tcp_pcb;
+}
+
+int net_socket_readable(int fd) {
+  struct sock_snap s;
+  if (fd_snap(fd, &s) < 0)
+    return 0;
+  if (s.kind == 1)
+    return net_udp_pending_peer((uint16_t)s.port, s.peer_ip, s.peer_port,
+                                s.connected);
+  if (s.kind == 2)
+    return net_icmp_pending_peer((uint16_t)s.port, s.peer_ip, s.connected);
+  if (s.kind == 3) {
+    if (s.shut_rd)
+      return 1;
+    if (s.pcb < 0)
+      return 0;
+    return tcp_readable(s.pcb);
+  }
+  return 0;
+}
+
+int net_socket_writable(int fd) {
+  struct sock_snap s;
+  if (fd_snap(fd, &s) < 0)
+    return 0;
+  if (s.kind == 1 || s.kind == 2)
+    return !s.shut_wr;
+  if (s.kind == 3) {
+    if (s.shut_wr || s.pcb < 0)
+      return 0;
+    return tcp_writable(s.pcb);
+  }
+  return 0;
+}
+
+int64_t sys_setsockopt(int fd, int level, int optname, const void *optval,
+                       int optlen) {
+  if (fd < 0 || fd >= MAXFD)
+    return -EBADF;
+  int tgid = current ? current->tgid : 0;
+  struct fdent *fdt = fdtable_of();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(tgid), &flags);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+    return -EBADF;
+  }
+  struct fdent *e = &fdt[fd];
+  int kind = path_kind(e->path);
+  if (!kind) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+    return -ENOTSOCK;
+  }
+  int64_t ret = 0;
+  if (level == SOL_SOCKET) {
+    switch (optname) {
+    case SO_RCVTIMEO:
+    case SO_RCVTIMEO_NEW:
+    case SO_SNDTIMEO:
+    case SO_SNDTIMEO_NEW: {
+      if (!optval || optlen < (int)sizeof(struct timeval)) {
+        ret = !optval ? -EFAULT : -EINVAL;
+        break;
+      }
+      struct timeval tv;
+      memcpy(&tv, optval, sizeof(tv));
+      if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000) {
+        ret = -EINVAL;
+        break;
+      }
+      uint64_t ns = (uint64_t)tv.tv_sec * 1000000000ULL +
+                    (uint64_t)tv.tv_usec * 1000ULL;
+      if (optname == SO_RCVTIMEO || optname == SO_RCVTIMEO_NEW)
+        e->sock_rcvtimeo_ns = ns;
+      else
+        e->sock_sndtimeo_ns = ns;
+      break;
+    }
+    case SO_REUSEADDR:
+    case SO_BROADCAST:
+    case SO_KEEPALIVE:
+    case SO_RCVBUF:
+    case SO_SNDBUF:
+    case SO_TIMESTAMP:
+    case SO_TIMESTAMP_NEW: {
+      if (!optval || optlen < (int)sizeof(int)) {
+        ret = !optval ? -EFAULT : -EINVAL;
+        break;
+      }
+      int v;
+      memcpy(&v, optval, sizeof(v));
+      if (optname == SO_REUSEADDR)
+        e->sock_reuseaddr = v != 0;
+      else if (optname == SO_BROADCAST)
+        e->sock_broadcast = v != 0;
+      else if (optname == SO_KEEPALIVE)
+        e->sock_keepalive = v != 0;
+      else if (optname == SO_TIMESTAMP || optname == SO_TIMESTAMP_NEW)
+        e->sock_timestamp = v != 0;
+      else if (optname == SO_RCVBUF)
+        e->sock_rcvbuf = v;
+      else
+        e->sock_sndbuf = v;
+      break;
+    }
+    default:
+      ret = -ENOPROTOOPT;
+      break;
+    }
+  } else if (level == IPPROTO_IP) {
+    switch (optname) {
+    case IP_RETOPTS:
+      if (optlen > 0 && !optval) {
+        ret = -EFAULT;
+        break;
+      }
+      ret = 0;
+      break;
+    case IP_RECVTTL:
+    case IP_TTL:
+    case IP_TOS: {
+      if (!optval || optlen < (int)sizeof(int)) {
+        ret = !optval ? -EFAULT : -EINVAL;
+        break;
+      }
+      int v;
+      memcpy(&v, optval, sizeof(v));
+      if (optname == IP_RECVTTL)
+        e->sock_recvttl = v != 0;
+      else if (optname == IP_TTL)
+        e->sock_ip_ttl = v;
+      else
+        e->sock_ip_tos = v;
+      break;
+    }
+    default:
+      ret = -ENOPROTOOPT;
+      break;
+    }
+  } else if (level == IPPROTO_TCP) {
+    switch (optname) {
+    case TCP_NODELAY:
+    case TCP_FASTOPEN_CONNECT:
+    case TCP_FASTOPEN: {
+      if (!optval || optlen < (int)sizeof(int)) {
+        ret = !optval ? -EFAULT : -EINVAL;
+        break;
+      }
+      int v;
+      memcpy(&v, optval, sizeof(v));
+      if (optname == TCP_NODELAY)
+        e->sock_tcp_nodelay = v != 0;
+      else if (optname == TCP_FASTOPEN_CONNECT)
+        e->sock_tcp_fastopen = v != 0;
+      else
+        e->sock_tcp_fastopen = v;
+      break;
+    }
+    default:
+      ret = -ENOPROTOOPT;
+      break;
+    }
+  } else {
+    ret = -ENOPROTOOPT;
+  }
+  spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+  return ret;
 }
 
 int64_t sys_socket(int domain, int type, int protocol) {
   if (domain != 2)
     return -EAFNOSUPPORT;
-  if (type != 2 && type != 1)
+  int extra = type & (SOCK_NONBLOCK | SOCK_CLOEXEC);
+  int base_type = type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
+  if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM &&
+      base_type != SOCK_RAW)
     return -ESOCKTNOSUPPORT;
+  int kind;
+  if (base_type == SOCK_STREAM) {
+    if (protocol != 0 && protocol != IPPROTO_TCP)
+      return -EPROTONOSUPPORT;
+    kind = 3;
+  } else if (base_type == SOCK_DGRAM) {
+    if (protocol == IPPROTO_ICMP)
+      kind = 2;
+    else if (protocol == 0 || protocol == IPPROTO_UDP)
+      kind = 1;
+    else
+      return -EPROTONOSUPPORT;
+  } else {
+    if (protocol != IPPROTO_ICMP)
+      return -EPROTONOSUPPORT;
+    kind = 2;
+  }
+  int fdflags = 0;
+  if (extra & SOCK_NONBLOCK)
+    fdflags |= O_NONBLOCK;
+  if (extra & SOCK_CLOEXEC)
+    fdflags |= O_CLOEXEC;
 
   int tgid = current ? current->tgid : 0;
   struct fdent *fdt = fdtable_of();
   uint64_t flags;
   spin_lock_irqsave(fd_lock_of(tgid), &flags);
-  for (int i = 3; i < 64; i++) {
+  for (int i = 3; i < MAXFD; i++) {
     if (!fdt[i].used) {
-      fdt[i].used = 1;
-      if (type == 2 && protocol == 1) {
-        char idstr[10];
-        port_to_str(idstr, icmp_new_id());
-        strcpy(fdt[i].path, "/net/icmp/");
-        strcat(fdt[i].path, idstr);
-      } else {
-        strcpy(fdt[i].path, type == 2 ? "/net/udp/0" : "/net/tcp/0");
-      }
-      fdt[i].flags = 0;
-      tcp_pcbs[i] = -1;
-      ip_recvttl[i] = 0;
+      sock_init_entry(&fdt[i], fdflags);
+      if (kind == 2)
+        update_port_path(&fdt[i], 2, icmp_new_id());
+      else if (kind == 1)
+        strcpy(fdt[i].path, "/net/udp/0");
+      else
+        strcpy(fdt[i].path, "/net/tcp/0");
       spin_unlock_irqrestore(fd_lock_of(tgid), flags);
       return i;
     }
@@ -189,15 +537,20 @@ int64_t sys_socket(int domain, int type, int protocol) {
   return -EMFILE;
 }
 
-int64_t sys_bind(int fd, const struct sockaddr_in *addr, int addrlen) {
-  (void)addrlen;
-  if (fd < 0 || fd >= 64)
+int64_t sys_bind(int fd, const void *addr, int addrlen) {
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
-  int tgid = current ? current->tgid : 0;
-  uint16_t port = (addr->sin_port >> 8) | (addr->sin_port << 8);
-  char port_str[10];
-  port_to_str(port_str, port);
+  if (!addr)
+    return -EFAULT;
+  if (addrlen < (int)sizeof(struct sockaddr_in))
+    return -EINVAL;
+  struct sockaddr_in sin;
+  memcpy(&sin, addr, sizeof(sin));
+  if (sin.sin_family != 2)
+    return -EAFNOSUPPORT;
+  uint16_t port = (uint16_t)((sin.sin_port >> 8) | (sin.sin_port << 8));
 
+  int tgid = current ? current->tgid : 0;
   struct fdent *fdt = fdtable_of();
   uint64_t flags;
   spin_lock_irqsave(fd_lock_of(tgid), &flags);
@@ -205,136 +558,232 @@ int64_t sys_bind(int fd, const struct sockaddr_in *addr, int addrlen) {
     spin_unlock_irqrestore(fd_lock_of(tgid), flags);
     return -EBADF;
   }
-  if (strncmp(fdt[fd].path, "/net/udp/", 9) != 0 &&
-      strncmp(fdt[fd].path, "/net/tcp/", 9) != 0 &&
-      strncmp(fdt[fd].path, "/net/icmp/", 10) != 0) {
+  struct fdent *e = &fdt[fd];
+  int kind = path_kind(e->path);
+  if (!kind) {
     spin_unlock_irqrestore(fd_lock_of(tgid), flags);
     return -ENOTSOCK;
   }
-  if (strncmp(fdt[fd].path, "/net/icmp/", 10) == 0) {
-    if (port != 0) {
-      strcpy(fdt[fd].path, "/net/icmp/");
-      strcat(fdt[fd].path, port_str);
-    }
+  if (kind == 2) {
+    if (port != 0)
+      update_port_path(e, 2, port);
+    e->sock_bound = 1;
   } else {
-    strcpy(fdt[fd].path, strncmp(fdt[fd].path, "/net/udp/", 9) == 0
-                             ? "/net/udp/"
-                             : "/net/tcp/");
-    strcat(fdt[fd].path, port_str);
+    if (e->sock_bound) {
+      spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+      return -EINVAL;
+    }
+    if (port == 0)
+      port = alloc_ephemeral_locked(fdt, kind);
+    if (port == 0) {
+      spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+      return -EADDRNOTAVAIL;
+    }
+    update_port_path(e, kind, port);
+    e->sock_bound = 1;
   }
   spin_unlock_irqrestore(fd_lock_of(tgid), flags);
   return 0;
 }
 
 int64_t sys_sendto(int fd, const void *buf, size_t len, int flags,
-                   const struct sockaddr_in *dest_addr, int addrlen) {
+                   const void *dest_addr, int addrlen) {
   (void)flags;
-  (void)addrlen;
-  if (fd < 0 || fd >= 64)
-    return -EBADF;
-  int tgid = current ? current->tgid : 0;
-  struct fdent *fdt = fdtable_of();
-  uint64_t fl;
-  spin_lock_irqsave(fd_lock_of(tgid), &fl);
-  if (!fdt[fd].used) {
-    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-    return -EBADF;
-  }
-  int kind = 0;
-  int src_port = 0;
-  if (strncmp(fdt[fd].path, "/net/udp/", 9) == 0) {
-    kind = 1;
-    src_port = str_to_port(fdt[fd].path + 9);
-  } else if (strncmp(fdt[fd].path, "/net/icmp/", 10) == 0) {
-    kind = 2;
-    src_port = str_to_port(fdt[fd].path + 10);
-  }
-  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-  if (!kind)
-    return -ENOTSOCK;
-  if (!dest_addr)
-    return -EINVAL;
-  uint32_t dst_ip = dest_addr->sin_addr;
-
-  if (kind == 1) {
-    uint16_t dst_port = (dest_addr->sin_port >> 8) |
-                        (dest_addr->sin_port << 8);
-    return net_send_udp(dst_ip, src_port, dst_port, (uint8_t *)buf, len);
+  struct sock_snap s;
+  int rc = fd_snap(fd, &s);
+  if (rc < 0)
+    return rc;
+  if (s.kind == 3) {
+    if (s.shut_wr)
+      return -EPIPE;
+    if (s.pcb < 0)
+      return -ENOTCONN;
+    if (len > 0x7FFFFFFFUL)
+      return -EMSGSIZE;
+    return tcp_write(s.pcb, (void *)buf, (int)len);
   }
 
+  if (dest_addr) {
+    if (addrlen < (int)sizeof(struct sockaddr_in))
+      return -EINVAL;
+    struct sockaddr_in da;
+    memcpy(&da, dest_addr, sizeof(da));
+    if (da.sin_family != 2)
+      return -EAFNOSUPPORT;
+    uint16_t dst_port = (uint16_t)((da.sin_port >> 8) | (da.sin_port << 8));
+    uint32_t dst_ip = da.sin_addr;
+
+    if (s.kind == 1) {
+      if (len > 1458)
+        return -EMSGSIZE;
+      int port = s.port;
+      if (port == 0) {
+        int tgid = current ? current->tgid : 0;
+        struct fdent *fdt = fdtable_of();
+        uint64_t fl;
+        spin_lock_irqsave(fd_lock_of(tgid), &fl);
+        if (!fdt[fd].used || path_kind(fdt[fd].path) != 1) {
+          spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+          return -EBADF;
+        }
+        port = str_to_port(fdt[fd].path + 9);
+        if (port == 0) {
+          port = alloc_ephemeral_locked(fdt, 1);
+          if (port)
+            update_port_path(&fdt[fd], 1, (uint16_t)port);
+        }
+        fdt[fd].sock_bound = 1;
+        spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+        if (port == 0)
+          return -EADDRNOTAVAIL;
+      }
+      int ret = net_send_udp(dst_ip, (uint16_t)port, dst_port, (uint8_t *)buf,
+                             (int)len);
+      return ret < 0 ? -EMSGSIZE : ret;
+    }
+
+    if (len < 8 || len > 1466)
+      return -EINVAL;
+    uint8_t tmp[1500];
+    memcpy(tmp, buf, len);
+    if (tmp[0] == 8 && tmp[1] == 0) {
+      tmp[4] = (uint8_t)((s.port >> 8) & 0xFF);
+      tmp[5] = (uint8_t)(s.port & 0xFF);
+    }
+    int ret = net_send_icmp(dst_ip, tmp, (int)len);
+    return ret < 0 ? -EINVAL : ret;
+  }
+
+  if (!s.connected)
+    return -EDESTADDRREQ;
+  if (s.kind == 1) {
+    if (s.shut_wr)
+      return -EPIPE;
+    if (len > 1458)
+      return -EMSGSIZE;
+    int port = s.port;
+    if (port == 0) {
+      int tgid = current ? current->tgid : 0;
+      struct fdent *fdt = fdtable_of();
+      uint64_t fl;
+      spin_lock_irqsave(fd_lock_of(tgid), &fl);
+      if (!fdt[fd].used || path_kind(fdt[fd].path) != 1) {
+        spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+        return -EBADF;
+      }
+      port = str_to_port(fdt[fd].path + 9);
+      if (port == 0) {
+        port = alloc_ephemeral_locked(fdt, 1);
+        if (port)
+          update_port_path(&fdt[fd], 1, (uint16_t)port);
+      }
+      fdt[fd].sock_bound = 1;
+      spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+      if (port == 0)
+        return -EADDRNOTAVAIL;
+    }
+    int ret = net_send_udp(s.peer_ip, (uint16_t)port, s.peer_port,
+                           (uint8_t *)buf, (int)len);
+    return ret < 0 ? -EMSGSIZE : ret;
+  }
   if (len < 8 || len > 1466)
     return -EINVAL;
   uint8_t tmp[1500];
   memcpy(tmp, buf, len);
   if (tmp[0] == 8 && tmp[1] == 0) {
-    tmp[4] = (src_port >> 8) & 0xFF;
-    tmp[5] = src_port & 0xFF;
+    tmp[4] = (uint8_t)((s.port >> 8) & 0xFF);
+    tmp[5] = (uint8_t)(s.port & 0xFF);
   }
-  int ret = net_send_icmp(dst_ip, tmp, (int)len);
+  int ret = net_send_icmp(s.peer_ip, tmp, (int)len);
   return ret < 0 ? -EINVAL : ret;
 }
 
-int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,
-                     struct sockaddr_in *src_addr, int *addrlen) {
-  if (fd < 0 || fd >= 64)
-    return -EBADF;
-  int tgid = current ? current->tgid : 0;
-  struct fdent *fdt = fdtable_of();
-  uint64_t fl;
-  spin_lock_irqsave(fd_lock_of(tgid), &fl);
-  if (!fdt[fd].used) {
-    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-    return -EBADF;
-  }
-  int kind = 0;
-  int port = 0;
-  int nonblock = (fdt[fd].flags & O_NONBLOCK) != 0 ||
-                 (flags & MSG_DONTWAIT) != 0;
-  if (strncmp(fdt[fd].path, "/net/udp/", 9) == 0) {
-    kind = 1;
-    port = str_to_port(fdt[fd].path + 9);
-  } else if (strncmp(fdt[fd].path, "/net/icmp/", 10) == 0) {
-    kind = 2;
-    port = str_to_port(fdt[fd].path + 10);
-  }
-  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-  if (!kind)
-    return -ENOTSOCK;
-  while (1) {
-    if (kind == 1) {
-      struct udp_packet *pkt = net_recv_udp(port);
+static int64_t sock_recv_dgram(const struct sock_snap *s, void *buf, size_t len,
+                               int flags, struct recv_result *res) {
+  int nonblock = s->nonblock || (flags & MSG_DONTWAIT) != 0;
+  uint64_t deadline = 0;
+  if (s->rcvtimeo_ns)
+    deadline = clock_monotonic_ns() + s->rcvtimeo_ns;
+  for (;;) {
+    net_poll_rx();
+    if (s->shut_rd)
+      return 0;
+    if (s->kind == 1) {
+      struct udp_packet *pkt = net_recv_udp_peer((uint16_t)s->port, s->peer_ip,
+                                                 s->peer_port, s->connected);
       if (pkt) {
-        size_t copy_len = pkt->len < (int)len ? pkt->len : (int)len;
-        memcpy(buf, pkt->data, copy_len);
-        fill_sockaddr(src_addr, pkt->src_ip, pkt->src_port);
-        if (addrlen)
-          *addrlen = (int)sizeof(struct sockaddr_in);
+        size_t copy_len = pkt->len < (int)len ? (size_t)pkt->len : len;
+        if (copy_len)
+          memcpy(buf, pkt->data, copy_len);
+        res->src_ip = pkt->src_ip;
+        res->src_port = pkt->src_port;
+        res->ttl = 0;
+        res->timestamp_ns = pkt->rx_time_ns;
         net_free_udp(pkt);
-        return copy_len;
+        return (int64_t)copy_len;
       }
     } else {
-      struct icmp_packet *pkt = net_recv_icmp(port);
+      struct icmp_packet *pkt = net_recv_icmp_peer((uint16_t)s->port, s->peer_ip,
+                                                   s->connected);
       if (pkt) {
-        size_t copy_len = pkt->len < (int)len ? pkt->len : (int)len;
-        memcpy(buf, pkt->data, copy_len);
-        fill_sockaddr(src_addr, pkt->src_ip, 0);
-        if (addrlen)
-          *addrlen = (int)sizeof(struct sockaddr_in);
+        size_t copy_len = pkt->len < (int)len ? (size_t)pkt->len : len;
+        if (copy_len)
+          memcpy(buf, pkt->data, copy_len);
+        res->src_ip = pkt->src_ip;
+        res->src_port = 0;
+        res->ttl = pkt->ttl;
+        res->timestamp_ns = pkt->rx_time_ns;
         net_free_icmp(pkt);
-        return copy_len;
+        return (int64_t)copy_len;
       }
     }
     if (nonblock)
       return -EAGAIN;
     if (signal_interrupt())
       return -EINTR;
+    if (deadline && clock_monotonic_ns() >= deadline)
+      return -EAGAIN;
     yield();
   }
 }
 
+int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,
+                     struct sockaddr_in *src_addr, int *addrlen) {
+  struct sock_snap s;
+  int rc = fd_snap(fd, &s);
+  if (rc < 0)
+    return rc;
+  if (s.kind == 3) {
+    if (s.shut_rd)
+      return 0;
+    if (s.pcb < 0)
+      return -ENOTCONN;
+    int nonblock = s.nonblock || (flags & MSG_DONTWAIT) != 0;
+    uint64_t deadline = 0;
+    if (s.rcvtimeo_ns)
+      deadline = clock_monotonic_ns() + s.rcvtimeo_ns;
+    int64_t ret = tcp_read_ex(s.pcb, buf, (int)len, nonblock, deadline);
+    if (ret >= 0) {
+      fill_sockaddr(src_addr, s.peer_ip, s.peer_port);
+      if (addrlen)
+        *addrlen = (int)sizeof(struct sockaddr_in);
+    }
+    return ret;
+  }
+  struct recv_result res;
+  memset(&res, 0, sizeof(res));
+  int64_t ret = sock_recv_dgram(&s, buf, len, flags, &res);
+  if (ret >= 0) {
+    fill_sockaddr(src_addr, res.src_ip, res.src_port);
+    if (addrlen)
+      *addrlen = (int)sizeof(struct sockaddr_in);
+  }
+  return ret;
+}
+
 int64_t sys_listen(int fd, int backlog) {
   (void)backlog;
-  if (fd < 0 || fd >= 64)
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
   int tgid = current ? current->tgid : 0;
   struct fdent *fdt = fdtable_of();
@@ -344,20 +793,48 @@ int64_t sys_listen(int fd, int backlog) {
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -EBADF;
   }
-  if (strncmp(fdt[fd].path, "/net/tcp/", 9) != 0) {
+  if (path_kind(fdt[fd].path) != 3) {
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -ENOTSOCK;
   }
+  if (fdt[fd].sock_connected || fdt[fd].sock_listening) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -EINVAL;
+  }
   int port = str_to_port(fdt[fd].path + 9);
+  if (port == 0) {
+    port = alloc_ephemeral_locked(fdt, 3);
+    if (port)
+      update_port_path(&fdt[fd], 3, (uint16_t)port);
+  }
   spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-  tcp_pcbs[fd] = tcp_listen(port);
-  return tcp_pcbs[fd] >= 0 ? 0 : -1;
+  if (port == 0)
+    return -EADDRNOTAVAIL;
+  int pcb = tcp_listen((uint16_t)port);
+  if (pcb < 0)
+    return -EMFILE;
+  spin_lock_irqsave(fd_lock_of(tgid), &fl);
+  if (!fdt[fd].used || path_kind(fdt[fd].path) != 3) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -EBADF;
+  }
+  fdt[fd].tcp_pcb = pcb;
+  fdt[fd].sock_listening = 1;
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+  return 0;
 }
 
-int64_t sys_accept(int fd, void *addr, int *addrlen) {
-  (void)addr;
-  (void)addrlen;
-  if (fd < 0 || fd >= 64)
+int64_t sys_accept4(int fd, void *addr, int *addrlen, int flags) {
+  if (flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC))
+    return -EINVAL;
+  if (addr && !addrlen)
+    return -EFAULT;
+  if (addrlen) {
+    int cap = *addrlen;
+    if (cap < 0)
+      return -EINVAL;
+  }
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
   int tgid = current ? current->tgid : 0;
   struct fdent *fdt = fdtable_of();
@@ -367,71 +844,117 @@ int64_t sys_accept(int fd, void *addr, int *addrlen) {
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -EBADF;
   }
-  int listen_pcb = tcp_pcbs[fd];
+  if (path_kind(fdt[fd].path) != 3) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -ENOTSOCK;
+  }
+  if (!fdt[fd].sock_listening) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -EINVAL;
+  }
+  int listen_pcb = fdt[fd].tcp_pcb;
   spin_unlock_irqrestore(fd_lock_of(tgid), fl);
   if (listen_pcb < 0)
     return -EINVAL;
 
   int pcb_idx = tcp_accept(listen_pcb);
   if (pcb_idx < 0)
-    return -EINTR;
+    return pcb_idx;
 
+  uint32_t peer_ip = 0;
+  uint16_t peer_port = 0;
+  tcp_peer(pcb_idx, &peer_ip, &peer_port);
+  int lp = tcp_local_port(pcb_idx);
+  int fdflags = 0;
+  if (flags & SOCK_NONBLOCK)
+    fdflags |= O_NONBLOCK;
+  if (flags & SOCK_CLOEXEC)
+    fdflags |= O_CLOEXEC;
   spin_lock_irqsave(fd_lock_of(tgid), &fl);
-  for (int i = 3; i < 64; i++) {
+  for (int i = 3; i < MAXFD; i++) {
     if (!fdt[i].used) {
-      fdt[i].used = 1;
-      strcpy(fdt[i].path, "/net/tcp/est");
-      tcp_pcbs[i] = pcb_idx;
+      sock_init_entry(&fdt[i], fdflags);
+      update_port_path(&fdt[i], 3, (uint16_t)(lp > 0 ? lp : 0));
+      fdt[i].tcp_pcb = pcb_idx;
+      fdt[i].sock_bound = 1;
+      fdt[i].sock_connected = 1;
+      fdt[i].sock_peer_ip = peer_ip;
+      fdt[i].sock_peer_port = peer_port;
       spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+      if (addr && addrlen) {
+        struct sockaddr_in sa;
+        fill_sockaddr(&sa, peer_ip, peer_port);
+        int cap2 = *addrlen;
+        if (cap2 < 0)
+          cap2 = 0;
+        int n = cap2 < (int)sizeof(sa) ? cap2 : (int)sizeof(sa);
+        if (n > 0)
+          memcpy(addr, &sa, n);
+        *addrlen = (int)sizeof(sa);
+      }
       return i;
     }
   }
   spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+  tcp_close(pcb_idx);
   return -EMFILE;
 }
 
+int64_t sys_accept(int fd, void *addr, int *addrlen) {
+  return sys_accept4(fd, addr, addrlen, 0);
+}
+
 int64_t sys_tcp_read(int fd, void *buf, size_t len) {
-  if (fd < 0 || fd >= 64)
-    return -EBADF;
-  int tgid = current ? current->tgid : 0;
-  struct fdent *fdt = fdtable_of();
-  uint64_t fl;
-  spin_lock_irqsave(fd_lock_of(tgid), &fl);
-  if (!fdt[fd].used) {
-    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-    return -EBADF;
-  }
-  int pcb = tcp_pcbs[fd];
-  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-  if (pcb < 0)
+  struct sock_snap s;
+  int rc = fd_snap(fd, &s);
+  if (rc < 0)
+    return rc;
+  if (s.kind != 3)
+    return -ENOTSOCK;
+  if (s.shut_rd)
+    return 0;
+  if (s.pcb < 0)
+    return -ENOTCONN;
+  if (len > 0x7FFFFFFFUL)
     return -EINVAL;
-  return tcp_read(pcb, buf, len);
+  uint64_t deadline = 0;
+  if (s.rcvtimeo_ns)
+    deadline = clock_monotonic_ns() + s.rcvtimeo_ns;
+  return tcp_read_ex(s.pcb, buf, (int)len, s.nonblock, deadline);
 }
 
 int64_t sys_tcp_write(int fd, const void *buf, size_t len) {
-  if (fd < 0 || fd >= 64)
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
   if (len > 0x7FFFFFFFUL)
     return -EINVAL;
-  int tgid = current ? current->tgid : 0;
-  struct fdent *fdt = fdtable_of();
-  uint64_t fl;
-  spin_lock_irqsave(fd_lock_of(tgid), &fl);
-  if (!fdt[fd].used) {
-    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-    return -EBADF;
-  }
-  int pcb = tcp_pcbs[fd];
-  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-  if (pcb < 0)
-    return -EINVAL;
-  return tcp_write(pcb, (void *)buf, len);
+  struct sock_snap s;
+  int rc = fd_snap(fd, &s);
+  if (rc < 0)
+    return rc;
+  if (s.kind != 3)
+    return -ENOTSOCK;
+  if (s.shut_wr)
+    return -EPIPE;
+  if (s.pcb < 0)
+    return -ENOTCONN;
+  return tcp_write(s.pcb, (void *)buf, (int)len);
 }
 
 int64_t sys_connect(int fd, const void *addr, int addrlen) {
-  (void)addrlen;
-  if (fd < 0 || fd >= 64)
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
+  if (!addr)
+    return -EFAULT;
+  if (addrlen < (int)sizeof(struct sockaddr_in))
+    return -EINVAL;
+  struct sockaddr_in sin;
+  memcpy(&sin, addr, sizeof(sin));
+  if (sin.sin_family != 2)
+    return -EAFNOSUPPORT;
+  uint32_t dst_ip = sin.sin_addr;
+  uint16_t dst_port = (uint16_t)((sin.sin_port >> 8) | (sin.sin_port << 8));
+
   int tgid = current ? current->tgid : 0;
   struct fdent *fdt = fdtable_of();
   uint64_t fl;
@@ -440,55 +963,89 @@ int64_t sys_connect(int fd, const void *addr, int addrlen) {
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -EBADF;
   }
-  if (strncmp(fdt[fd].path, "/net/udp/", 9) == 0 ||
-      strncmp(fdt[fd].path, "/net/icmp/", 10) == 0) {
+  struct fdent *e = &fdt[fd];
+  int kind = path_kind(e->path);
+  if (!kind) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -ENOTSOCK;
+  }
+  if (kind == 1 || kind == 2) {
+    if (kind == 1 && str_to_port(e->path + 9) == 0) {
+      int port = alloc_ephemeral_locked(fdt, 1);
+      if (!port) {
+        spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+        return -EADDRNOTAVAIL;
+      }
+      update_port_path(e, 1, (uint16_t)port);
+      e->sock_bound = 1;
+    }
+    e->sock_connected = 1;
+    e->sock_peer_ip = dst_ip;
+    e->sock_peer_port = dst_port;
+    e->sock_error = 0;
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return 0;
   }
-  if (strncmp(fdt[fd].path, "/net/tcp/", 9) != 0) {
+  if (e->sock_listening) {
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-    return -ENOTSOCK;
+    return -EOPNOTSUPP;
   }
+  int local_port = kind == 3 ? str_to_port(e->path + 9) : 0;
   spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-  const struct sockaddr_in *sin = addr;
-  uint32_t dst_ip = sin->sin_addr;
-  uint16_t dst_port = (sin->sin_port >> 8) | (sin->sin_port << 8);
-  extern int tcp_connect(uint32_t dst_ip, uint16_t dst_port);
-  extern int tcp_wait_connect(int pcb_idx);
-  int pcb_idx = tcp_connect(dst_ip, dst_port);
-  if (pcb_idx < 0)
-    return -ECONNREFUSED;
-  spin_lock_irqsave(fd_lock_of(tgid), &fl);
-  if (fdt[fd].used)
-    tcp_pcbs[fd] = pcb_idx;
-  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-  int wait_ret = tcp_wait_connect(pcb_idx);
-  return wait_ret;
-}
 
-int64_t sys_getsockname(int fd, void *addr, int *addrlen) {
-  if (fd < 0 || fd >= 64)
-    return -EBADF;
-  int tgid = current ? current->tgid : 0;
-  struct fdent *fdt = fdtable_of();
-  uint64_t fl;
+  extern int tcp_connect(uint32_t dst_ip, uint16_t dst_port,
+                         uint16_t local_port);
+  extern int tcp_wait_connect(int pcb_idx);
+  int pcb_idx = tcp_connect(dst_ip, dst_port, (uint16_t)local_port);
+  if (pcb_idx < 0)
+    return pcb_idx;
   spin_lock_irqsave(fd_lock_of(tgid), &fl);
   if (!fdt[fd].used) {
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    tcp_close(pcb_idx);
     return -EBADF;
   }
-  int port = -1;
-  if (strncmp(fdt[fd].path, "/net/udp/", 9) == 0)
-    port = str_to_port(fdt[fd].path + 9);
-  else if (strncmp(fdt[fd].path, "/net/icmp/", 10) == 0)
-    port = str_to_port(fdt[fd].path + 10);
-  else if (strncmp(fdt[fd].path, "/net/tcp/", 9) == 0)
-    port = str_to_port(fdt[fd].path + 9);
+  fdt[fd].tcp_pcb = pcb_idx;
+  fdt[fd].sock_connected = 1;
+  fdt[fd].sock_peer_ip = dst_ip;
+  fdt[fd].sock_peer_port = dst_port;
+  fdt[fd].sock_error = 0;
   spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-  if (port < 0)
-    return -ENOTSOCK;
+  int wait_ret = tcp_wait_connect(pcb_idx);
+  if (wait_ret < 0) {
+    tcp_close(pcb_idx);
+    spin_lock_irqsave(fd_lock_of(tgid), &fl);
+    if (fdt[fd].used && fdt[fd].tcp_pcb == pcb_idx) {
+      fdt[fd].tcp_pcb = -1;
+      fdt[fd].sock_connected = 0;
+      fdt[fd].sock_error = -wait_ret;
+    }
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return wait_ret;
+  }
+  int lp = tcp_local_port(pcb_idx);
+  if (lp > 0) {
+    spin_lock_irqsave(fd_lock_of(tgid), &fl);
+    if (fdt[fd].used && fdt[fd].tcp_pcb == pcb_idx)
+      update_port_path(&fdt[fd], 3, (uint16_t)lp);
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+  }
+  return 0;
+}
+
+int64_t sys_getsockname(int fd, void *addr, int *addrlen) {
+  struct sock_snap s;
+  int rc = fd_snap(fd, &s);
+  if (rc < 0)
+    return rc;
   if (!addr || !addrlen)
     return -EFAULT;
+  int port = s.port;
+  if (s.kind == 3 && s.pcb >= 0) {
+    int lp = tcp_local_port(s.pcb);
+    if (lp >= 0)
+      port = lp;
+  }
   struct sockaddr_in sa;
   fill_sockaddr(&sa, my_ip, (uint16_t)port);
   int cap = *addrlen;
@@ -501,32 +1058,171 @@ int64_t sys_getsockname(int fd, void *addr, int *addrlen) {
   return 0;
 }
 
+int64_t sys_getpeername(int fd, void *addr, int *addrlen) {
+  struct sock_snap s;
+  int rc = fd_snap(fd, &s);
+  if (rc < 0)
+    return rc;
+  if (!addr || !addrlen)
+    return -EFAULT;
+  if (!s.connected)
+    return -ENOTCONN;
+  if (s.kind == 3 && s.pcb >= 0) {
+    uint32_t ip = s.peer_ip;
+    uint16_t port = s.peer_port;
+    if (tcp_peer(s.pcb, &ip, &port) == 0) {
+      s.peer_ip = ip;
+      s.peer_port = port;
+    }
+  }
+  struct sockaddr_in sa;
+  fill_sockaddr(&sa, s.peer_ip, s.peer_port);
+  int cap = *addrlen;
+  if (cap < 0)
+    return -EINVAL;
+  int n = cap < (int)sizeof(sa) ? cap : (int)sizeof(sa);
+  if (n > 0)
+    memcpy(addr, &sa, n);
+  *addrlen = (int)sizeof(sa);
+  return 0;
+}
+
 int64_t sys_getsockopt(int fd, int level, int optname, void *optval,
                        int *optlen) {
-  (void)level;
-  (void)optname;
-  if (fd < 0 || fd >= 64)
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
-  int tgid = current ? current->tgid : 0;
-  struct fdent *fdt = fdtable_of();
-  uint64_t fl;
-  spin_lock_irqsave(fd_lock_of(tgid), &fl);
-  if (!fdt[fd].used) {
-    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-    return -EBADF;
-  }
-  int is_sock = strncmp(fdt[fd].path, "/net/", 5) == 0;
-  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-  if (!is_sock)
-    return -ENOTSOCK;
   if (!optlen)
     return -EFAULT;
-  if (optval && *optlen > 0) {
-    int val = 0x7FFFFFFF;
-    int n = *optlen < (int)sizeof(int) ? *optlen : (int)sizeof(int);
-    memcpy(optval, &val, n);
+  int cap = *optlen;
+  if (cap < 0)
+    return -EINVAL;
+  if (!optval && cap > 0)
+    return -EFAULT;
+
+  int tgid = current ? current->tgid : 0;
+  struct fdent *fdt = fdtable_of();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(tgid), &flags);
+  if (!fdt[fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+    return -EBADF;
   }
-  *optlen = (int)sizeof(int);
+  struct fdent *e = &fdt[fd];
+  int kind = path_kind(e->path);
+  if (!kind) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+    return -ENOTSOCK;
+  }
+  int ival = 0;
+  struct timeval tv;
+  memset(&tv, 0, sizeof(tv));
+  int vlen = (int)sizeof(int);
+  void *src = &ival;
+  int64_t ret = 0;
+  if (level == SOL_SOCKET) {
+    switch (optname) {
+    case SO_RCVTIMEO:
+    case SO_RCVTIMEO_NEW: {
+      uint64_t ns = e->sock_rcvtimeo_ns;
+      tv.tv_sec = (int64_t)(ns / 1000000000ULL);
+      tv.tv_usec = (int64_t)((ns % 1000000000ULL) / 1000ULL);
+      src = &tv;
+      vlen = (int)sizeof(tv);
+      break;
+    }
+    case SO_SNDTIMEO:
+    case SO_SNDTIMEO_NEW: {
+      uint64_t ns = e->sock_sndtimeo_ns;
+      tv.tv_sec = (int64_t)(ns / 1000000000ULL);
+      tv.tv_usec = (int64_t)((ns % 1000000000ULL) / 1000ULL);
+      src = &tv;
+      vlen = (int)sizeof(tv);
+      break;
+    }
+    case SO_ERROR:
+      ival = e->sock_error;
+      e->sock_error = 0;
+      break;
+    case SO_TYPE:
+      ival = kind == 3 ? SOCK_STREAM : SOCK_DGRAM;
+      break;
+    case SO_DOMAIN:
+      ival = 2;
+      break;
+    case SO_PROTOCOL:
+      ival = kind == 3 ? IPPROTO_TCP
+             : kind == 2 ? IPPROTO_ICMP
+                         : IPPROTO_UDP;
+      break;
+    case SO_REUSEADDR:
+      ival = e->sock_reuseaddr;
+      break;
+    case SO_BROADCAST:
+      ival = e->sock_broadcast;
+      break;
+    case SO_KEEPALIVE:
+      ival = e->sock_keepalive;
+      break;
+    case SO_RCVBUF:
+      ival = e->sock_rcvbuf;
+      break;
+    case SO_SNDBUF:
+      ival = e->sock_sndbuf;
+      break;
+    case SO_ACCEPTCONN:
+      ival = e->sock_listening;
+      break;
+    case SO_TIMESTAMP:
+    case SO_TIMESTAMP_NEW:
+      ival = e->sock_timestamp;
+      break;
+    default:
+      ret = -ENOPROTOOPT;
+      break;
+    }
+  } else if (level == IPPROTO_IP) {
+    switch (optname) {
+    case IP_RETOPTS:
+      vlen = 0;
+      break;
+    case IP_RECVTTL:
+      ival = e->sock_recvttl;
+      break;
+    case IP_TTL:
+      ival = e->sock_ip_ttl;
+      break;
+    case IP_TOS:
+      ival = e->sock_ip_tos;
+      break;
+    default:
+      ret = -ENOPROTOOPT;
+      break;
+    }
+  } else if (level == IPPROTO_TCP) {
+    switch (optname) {
+    case TCP_NODELAY:
+      ival = e->sock_tcp_nodelay;
+      break;
+    case TCP_FASTOPEN_CONNECT:
+      ival = e->sock_tcp_fastopen != 0;
+      break;
+    case TCP_FASTOPEN:
+      ival = e->sock_tcp_fastopen;
+      break;
+    default:
+      ret = -ENOPROTOOPT;
+      break;
+    }
+  } else {
+    ret = -ENOPROTOOPT;
+  }
+  spin_unlock_irqrestore(fd_lock_of(tgid), flags);
+  if (ret < 0)
+    return ret;
+  int n = cap < vlen ? cap : vlen;
+  if (n > 0)
+    memcpy(optval, src, n);
+  *optlen = vlen;
   return 0;
 }
 
@@ -534,28 +1230,142 @@ int64_t sys_sendmsg(int fd, const void *m, int flags) {
   const struct msghdr *msg = m;
   if (!msg)
     return -EFAULT;
-  uint8_t tmp[1500];
-  int total = 0;
+  struct sock_snap s;
+  int rc = fd_snap(fd, &s);
+  if (rc < 0)
+    return rc;
+  size_t limit = s.kind == 3 ? 65536 : 1458;
+  size_t total = 0;
   for (size_t i = 0; i < msg->msg_iovlen; i++) {
     size_t n = msg->msg_iov[i].iov_len;
-    if ((size_t)total + n > sizeof(tmp))
-      return -EINVAL;
-    if (n)
-      memcpy(tmp + total, msg->msg_iov[i].iov_base, n);
-    total += (int)n;
+    if (n > limit - total)
+      return -EMSGSIZE;
+    total += n;
   }
-  if (!msg->msg_name || msg->msg_namelen < (int)sizeof(struct sockaddr_in))
-    return -EINVAL;
-  return sys_sendto(fd, tmp, (size_t)total, flags,
-                    (const struct sockaddr_in *)msg->msg_name,
-                    msg->msg_namelen);
+  uint8_t *buf = kmalloc(total ? total : 1);
+  if (!buf)
+    return -ENOMEM;
+  size_t off = 0;
+  for (size_t i = 0; i < msg->msg_iovlen; i++) {
+    size_t n = msg->msg_iov[i].iov_len;
+    if (n) {
+      memcpy(buf + off, msg->msg_iov[i].iov_base, n);
+      off += n;
+    }
+  }
+  const void *dest = msg->msg_name;
+  int destlen = msg->msg_namelen;
+  int64_t ret;
+  if (s.kind == 3) {
+    if (total > 0x7FFFFFFFUL)
+      ret = -EMSGSIZE;
+    else
+      ret = sys_tcp_write(fd, (const char *)buf, total);
+  } else {
+    ret = sys_sendto(fd, buf, total, flags, dest, destlen);
+  }
+  kfree(buf);
+  return ret;
 }
 
 int64_t sys_recvmsg(int fd, void *m, int flags) {
   struct msghdr *msg = m;
   if (!msg)
     return -EFAULT;
-  if (fd < 0 || fd >= 64)
+  struct sock_snap s;
+  int rc = fd_snap(fd, &s);
+  if (rc < 0)
+    return rc;
+  if (s.kind == 3) {
+    if (s.shut_rd)
+      return 0;
+    if (s.pcb < 0)
+      return -ENOTCONN;
+    if (flags & MSG_ERRQUEUE)
+      return -EAGAIN;
+    size_t total = 0;
+    for (size_t i = 0; i < msg->msg_iovlen; i++)
+      total += msg->msg_iov[i].iov_len;
+    if (total == 0) {
+      msg->msg_controllen = 0;
+      msg->msg_flags = 0;
+      return 0;
+    }
+    size_t cap = total > 16384 ? 16384 : total;
+    uint8_t *buf = kmalloc(cap);
+    if (!buf)
+      return -ENOMEM;
+    int nonblock = s.nonblock || (flags & MSG_DONTWAIT) != 0;
+    uint64_t deadline = 0;
+    if (s.rcvtimeo_ns)
+      deadline = clock_monotonic_ns() + s.rcvtimeo_ns;
+    int64_t ret = tcp_read_ex(s.pcb, buf, (int)cap, nonblock, deadline);
+    if (ret > 0)
+      ret = copy_to_iov(msg->msg_iov, msg->msg_iovlen, buf, (int)ret);
+    if (ret >= 0)
+      fill_msghdr_name(msg, s.peer_ip, s.peer_port);
+    msg->msg_controllen = 0;
+    msg->msg_flags = 0;
+    kfree(buf);
+    return ret;
+  }
+  if (flags & MSG_ERRQUEUE)
+    return -EAGAIN;
+  size_t total = 0;
+  for (size_t i = 0; i < msg->msg_iovlen; i++)
+    total += msg->msg_iov[i].iov_len;
+  size_t cap = total > 1500 ? 1500 : total;
+  uint8_t *buf = kmalloc(cap ? cap : 1);
+  if (!buf)
+    return -ENOMEM;
+  struct recv_result res;
+  memset(&res, 0, sizeof(res));
+  int64_t ret = sock_recv_dgram(&s, buf, cap, flags, &res);
+  if (ret > 0)
+    ret = copy_to_iov(msg->msg_iov, msg->msg_iovlen, buf, (int)ret);
+  if (ret >= 0) {
+    fill_msghdr_name(msg, res.src_ip, res.src_port);
+    size_t ctlcap = msg->msg_controllen;
+    msg->msg_controllen = 0;
+    if (msg->msg_control) {
+      size_t off = 0;
+      if (s.timestamp && ctlcap >= off + 32) {
+        uint8_t cbuf[32];
+        memset(cbuf, 0, sizeof(cbuf));
+        *(uint64_t *)cbuf = 32;
+        *(int *)(cbuf + 8) = SOL_SOCKET;
+        *(int *)(cbuf + 12) = SCM_TIMESTAMP;
+        uint64_t ns = res.timestamp_ns ? res.timestamp_ns
+                                       : clock_realtime_ns();
+        struct timeval tv;
+        tv.tv_sec = (int64_t)(ns / 1000000000ULL);
+        tv.tv_usec = (int64_t)((ns % 1000000000ULL) / 1000ULL);
+        memcpy(cbuf + 16, &tv, sizeof(tv));
+        memcpy((uint8_t *)msg->msg_control + off, cbuf, sizeof(cbuf));
+        off += 32;
+      }
+      if (s.kind == 2 && s.recvttl && ctlcap >= off + 24) {
+        uint8_t cbuf[24];
+        memset(cbuf, 0, sizeof(cbuf));
+        *(uint64_t *)cbuf = 20;
+        *(int *)(cbuf + 8) = 0;
+        *(int *)(cbuf + 12) = 2;
+        *(int *)(cbuf + 16) = res.ttl;
+        memcpy((uint8_t *)msg->msg_control + off, cbuf, sizeof(cbuf));
+        off += 24;
+      }
+      msg->msg_controllen = off;
+    }
+    msg->msg_flags = 0;
+  }
+  kfree(buf);
+  return ret;
+}
+
+int64_t sys_shutdown(int fd, int how) {
+  if (how != 0 && how != 1 && how != 2)
+    return -EINVAL;
+  if (fd < 0 || fd >= MAXFD)
     return -EBADF;
   int tgid = current ? current->tgid : 0;
   struct fdent *fdt = fdtable_of();
@@ -565,62 +1375,39 @@ int64_t sys_recvmsg(int fd, void *m, int flags) {
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -EBADF;
   }
-  int kind = 0;
-  int port = 0;
-  int nonblock = (fdt[fd].flags & O_NONBLOCK) != 0 ||
-                 (flags & MSG_DONTWAIT) != 0;
-  if (strncmp(fdt[fd].path, "/net/udp/", 9) == 0) {
-    kind = 1;
-    port = str_to_port(fdt[fd].path + 9);
-  } else if (strncmp(fdt[fd].path, "/net/icmp/", 10) == 0) {
-    kind = 2;
-    port = str_to_port(fdt[fd].path + 10);
-  }
-  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
-  if (!kind)
+  struct fdent *e = &fdt[fd];
+  int kind = path_kind(e->path);
+  if (!kind) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -ENOTSOCK;
-  if (flags & MSG_ERRQUEUE)
-    return -EAGAIN;
-  while (1) {
-    if (kind == 1) {
-      struct udp_packet *pkt = net_recv_udp(port);
-      if (pkt) {
-        int ret = copy_to_iov(msg->msg_iov, msg->msg_iovlen, pkt->data,
-                              pkt->len);
-        fill_msghdr_name(msg, pkt->src_ip, pkt->src_port);
-        msg->msg_controllen = 0;
-        msg->msg_flags = 0;
-        net_free_udp(pkt);
-        return ret;
-      }
-    } else {
-      struct icmp_packet *pkt = net_recv_icmp(port);
-      if (pkt) {
-        int ret = copy_to_iov(msg->msg_iov, msg->msg_iovlen, pkt->data,
-                              pkt->len);
-        fill_msghdr_name(msg, pkt->src_ip, 0);
-        size_t ctlcap = msg->msg_controllen;
-        msg->msg_controllen = 0;
-        if (ip_recvttl[fd] && msg->msg_control && ctlcap >= 24) {
-          uint8_t cbuf[24];
-          memset(cbuf, 0, sizeof(cbuf));
-          *(uint64_t *)cbuf = 20;
-          *(int *)(cbuf + 8) = 0;
-          *(int *)(cbuf + 12) = 2;
-          *(int *)(cbuf + 16) = pkt->ttl;
-          memcpy(msg->msg_control, cbuf, sizeof(cbuf));
-          msg->msg_controllen = sizeof(cbuf);
-        }
-        msg->msg_flags = 0;
-        net_free_icmp(pkt);
-        return ret;
-      }
-    }
-    if (nonblock)
-      return -EAGAIN;
-    if (signal_interrupt())
-      return -EINTR;
-    yield();
   }
+  if (kind == 3) {
+    int pcb = e->tcp_pcb;
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    if (pcb < 0)
+      return -ENOTCONN;
+    int r = tcp_shutdown(pcb, how);
+    if (r < 0)
+      return r;
+    spin_lock_irqsave(fd_lock_of(tgid), &fl);
+    if (fdt[fd].used) {
+      if (how == 0 || how == 2)
+        fdt[fd].sock_shut_rd = 1;
+      if (how == 1 || how == 2)
+        fdt[fd].sock_shut_wr = 1;
+    }
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return 0;
+  }
+  if (!e->sock_connected) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -ENOTCONN;
+  }
+  if (how == 0 || how == 2)
+    e->sock_shut_rd = 1;
+  if (how == 1 || how == 2)
+    e->sock_shut_wr = 1;
+  spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+  return 0;
 }
 #endif
