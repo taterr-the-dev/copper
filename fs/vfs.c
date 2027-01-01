@@ -587,13 +587,13 @@ int vfs_mkdir(const char *p, uint32_t mode) {
   if (istmp(p))
     return tmp_fs.mkdir(0, p, mode);
   if (isproc(p))
-    return -1;
+    return -EROFS;
 
   struct mount_point *mp = find_mount(p);
   if (!mp)
-    return -1;
+    return -ENOENT;
   if (!mp->ops->mkdir)
-    return -1;
+    return -EROFS;
 
   const char *rel_path = get_relative_path(p, mp);
   return mp->ops->mkdir(mp->sb, rel_path, mode);

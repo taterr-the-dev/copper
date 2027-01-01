@@ -10,6 +10,7 @@ struct tfile {
   uint8_t *data;
   size_t size, cap;
   uint64_t ino;
+  uint32_t mode;
   int used;
   int is_dir;
   int is_symlink;
@@ -49,10 +50,10 @@ static int tmp_open(void *sb, const char *path, struct fs_file *f) {
   f->pos = 0;
   f->ino = tfs[i].ino;
   if (tfs[i].is_symlink) {
-    f->mode = 0120777;
+    f->mode = tfs[i].mode ? tfs[i].mode : 0120777;
     f->size = strlen(tfs[i].target);
   } else {
-    f->mode = tfs[i].is_dir ? 040755 : 0100644;
+    f->mode = tfs[i].mode;
   }
   f->uid = 0;
   f->gid = 0;
@@ -107,12 +108,14 @@ static int tmp_create(void *sb, const char *path) {
   tfs[i].used = 1;
   tfs[i].is_dir = 0;
   tfs[i].is_symlink = 0;
+  tfs[i].mode = 0100644;
   tfs[i].target[0] = 0;
   tfs[i].size = 0;
   tfs[i].cap = 0;
   tfs[i].data = 0;
   tfs[i].ino = next_tmp_ino++;
   strncpy(tfs[i].name, n, sizeof(tfs[i].name) - 1);
+  tfs[i].name[sizeof(tfs[i].name) - 1] = 0;
   return 0;
 }
 
@@ -133,24 +136,28 @@ int tmp_unlink_path(const char *path) {
 }
 
 static int tmp_mkdir(void *sb, const char *path, uint32_t mode) {
-  (void)sb; (void)mode;
-  if (strcmp(path, "/tmp") == 0) return -1;
+  (void)sb;
+  if (strcmp(path, "/tmp") == 0) return -EEXIST;
 
   const char *n = tname(path);
-  if (tfind(n) >= 0) return -1;
+  if (!n[0]) return -EEXIST;
+  if (strlen(n) >= sizeof(tfs[0].name)) return -ENAMETOOLONG;
+  if (tfind(n) >= 0) return -EEXIST;
 
   int i = talloc();
-  if (i < 0) return -1;
+  if (i < 0) return -ENOSPC;
 
   tfs[i].used = 1;
   tfs[i].is_dir = 1;
   tfs[i].is_symlink = 0;
+  tfs[i].mode = 0040000 | (mode & 07777);
   tfs[i].target[0] = 0;
   tfs[i].size = 0;
   tfs[i].cap = 0;
   tfs[i].data = 0;
   tfs[i].ino = next_tmp_ino++;
   strncpy(tfs[i].name, n, sizeof(tfs[i].name) - 1);
+  tfs[i].name[sizeof(tfs[i].name) - 1] = 0;
   return 0;
 }
 
@@ -214,7 +221,7 @@ static int tmp_readdir(void *sb, const char *path, int idx, struct fs_dirent *ou
       strncpy(out->name, final_name, sizeof(out->name) - 1);
       out->is_dir = tfs[i].is_dir;
       out->size = tfs[i].is_symlink ? strlen(tfs[i].target) : tfs[i].size;
-      out->mode = tfs[i].is_symlink ? 0120777 : (tfs[i].is_dir ? 0755 : 0644);
+      out->mode = tfs[i].mode;
       out->uid = 0;
       out->gid = 0;
       return 0;
@@ -240,6 +247,7 @@ static int tmp_symlink_path(void *sb, const char *path, const char *target) {
   tfs[i].used = 1;
   tfs[i].is_dir = 0;
   tfs[i].is_symlink = 1;
+  tfs[i].mode = 0120777;
   tfs[i].size = 0;
   tfs[i].cap = 0;
   tfs[i].data = 0;
