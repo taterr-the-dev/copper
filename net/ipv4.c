@@ -667,20 +667,18 @@ void net_poll_rx(void) {
 #ifdef CONFIG_NET_E1000
   extern int e1000_is_active(void);
   extern void e1000_poll_rx(void);
-  if (e1000_is_active()) {
+  if (e1000_is_active())
     e1000_poll_rx();
-    return;
-  }
 #endif
 
 #ifdef CONFIG_NET_RTL8139
   extern int rtl8139_is_active(void);
   extern void rtl8139_poll_rx(void);
-  if (rtl8139_is_active()) {
+  if (rtl8139_is_active())
     rtl8139_poll_rx();
-    return;
-  }
 #endif
+  extern void tcp_timer_poll(void);
+  tcp_timer_poll();
 }
 
 #endif
