@@ -67,8 +67,19 @@ struct msghdr {
   int msg_flags;
 };
 
+#define MSG_PEEK 0x02
+#define MSG_CTRUNC 0x08
+#define MSG_TRUNC 0x20
 #define MSG_DONTWAIT 0x40
+#define MSG_WAITALL 0x100
 #define MSG_ERRQUEUE 0x2000
+#define MSG_NOSIGNAL 0x4000
+#define MSG_WAITFORONE 0x10000
+
+#define POLLIN 0x001
+#define POLLOUT 0x004
+#define POLLERR 0x008
+#define POLLHUP 0x010
 
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
@@ -120,6 +131,14 @@ extern int tcp_local_port(int pcb_idx);
 extern int tcp_peer(int pcb_idx, uint32_t *ip, uint16_t *port);
 extern int tcp_readable(int pcb_idx);
 extern int tcp_writable(int pcb_idx);
+extern int tcp_get_status(int pcb_idx, int *state, int *err, int *rx_len,
+                          int *used);
+extern int tcp_take_error(int pcb_idx);
+extern int tcp_peek_ex(int pcb_idx, void *buf, int len, int nonblock,
+                      uint64_t deadline_ns);
+extern int tcp_write_ex(int pcb_idx, void *buf, int len, int nonblock,
+                        uint64_t deadline_ns);
+extern int tcp_listen_readable(int pcb_idx);
 extern void tcp_close(int pcb_idx);
 
 static uint32_t icmp_next_id;
@@ -133,6 +152,9 @@ struct sock_snap {
   uint32_t peer_ip;
   uint16_t peer_port;
   uint64_t rcvtimeo_ns;
+  uint64_t sndtimeo_ns;
+  int error;
+  int listening;
   int recvttl;
   int timestamp;
   int shut_rd;
@@ -256,6 +278,9 @@ static int fd_snap(int fd, struct sock_snap *s) {
   s->peer_ip = fdt[fd].sock_peer_ip;
   s->peer_port = fdt[fd].sock_peer_port;
   s->rcvtimeo_ns = fdt[fd].sock_rcvtimeo_ns;
+  s->sndtimeo_ns = fdt[fd].sock_sndtimeo_ns;
+  s->error = fdt[fd].sock_error;
+  s->listening = fdt[fd].sock_listening;
   s->recvttl = fdt[fd].sock_recvttl;
   s->timestamp = fdt[fd].sock_timestamp;
   s->shut_rd = fdt[fd].sock_shut_rd;
@@ -318,37 +343,67 @@ int tcp_get_pcb(int fd) {
   return fdt[fd].tcp_pcb;
 }
 
-int net_socket_readable(int fd) {
+int net_socket_events(int fd) {
   struct sock_snap s;
   if (fd_snap(fd, &s) < 0)
     return 0;
-  if (s.kind == 1)
-    return net_udp_pending_peer((uint16_t)s.port, s.peer_ip, s.peer_port,
-                                s.connected);
-  if (s.kind == 2)
-    return net_icmp_pending_peer((uint16_t)s.port, s.peer_ip, s.connected);
-  if (s.kind == 3) {
+  int ev = 0;
+  if (s.kind == 1 || s.kind == 2) {
     if (s.shut_rd)
-      return 1;
-    if (s.pcb < 0)
-      return 0;
-    return tcp_readable(s.pcb);
+      ev |= POLLIN;
+    else if (s.kind == 1) {
+      if (net_udp_pending_peer((uint16_t)s.port, s.peer_ip, s.peer_port,
+                               s.connected))
+        ev |= POLLIN;
+    } else {
+      if (net_icmp_pending_peer((uint16_t)s.port, s.peer_ip, s.connected))
+        ev |= POLLIN;
+    }
+    if (!s.shut_wr)
+      ev |= POLLOUT;
+    if (s.error)
+      ev |= POLLERR;
+    return ev;
   }
-  return 0;
+  if (s.kind != 3)
+    return 0;
+  if (s.shut_rd)
+    ev |= POLLIN;
+  if (s.error)
+    ev |= POLLERR;
+  if (s.pcb >= 0) {
+    int state = 0, err = 0, rx_len = 0, used = 0;
+    if (tcp_get_status(s.pcb, &state, &err, &rx_len, &used) == 0) {
+      if (used && state == 1) {
+        if (tcp_listen_readable(s.pcb))
+          ev |= POLLIN;
+      } else if (used) {
+        if (rx_len > 0 || err || state == 4 || state == 6 || state == 0)
+          ev |= POLLIN;
+        if (!s.shut_wr && !err && (state == 3 || state == 4))
+          ev |= POLLOUT;
+        if (err)
+          ev |= POLLERR;
+        if (state == 6 || state == 0)
+          ev |= POLLHUP;
+      } else {
+        ev |= POLLHUP;
+      }
+    }
+  } else if (s.error) {
+    ev |= POLLOUT | POLLHUP;
+  }
+  if (s.shut_wr)
+    ev &= ~POLLOUT;
+  return ev;
+}
+
+int net_socket_readable(int fd) {
+  return (net_socket_events(fd) & (POLLIN | POLLERR | POLLHUP)) != 0;
 }
 
 int net_socket_writable(int fd) {
-  struct sock_snap s;
-  if (fd_snap(fd, &s) < 0)
-    return 0;
-  if (s.kind == 1 || s.kind == 2)
-    return !s.shut_wr;
-  if (s.kind == 3) {
-    if (s.shut_wr || s.pcb < 0)
-      return 0;
-    return tcp_writable(s.pcb);
-  }
-  return 0;
+  return (net_socket_events(fd) & (POLLOUT | POLLERR)) != 0;
 }
 
 int64_t sys_setsockopt(int fd, int level, int optname, const void *optval,
@@ -586,22 +641,75 @@ int64_t sys_bind(int fd, const void *addr, int addrlen) {
   return 0;
 }
 
-int64_t sys_sendto(int fd, const void *buf, size_t len, int flags,
-                   const void *dest_addr, int addrlen) {
-  (void)flags;
+static int64_t tcp_send_fd(int fd, const void *buf, size_t len, int flags) {
   struct sock_snap s;
   int rc = fd_snap(fd, &s);
   if (rc < 0)
     return rc;
-  if (s.kind == 3) {
-    if (s.shut_wr)
-      return -EPIPE;
-    if (s.pcb < 0)
-      return -ENOTCONN;
-    if (len > 0x7FFFFFFFUL)
-      return -EMSGSIZE;
-    return tcp_write(s.pcb, (void *)buf, (int)len);
+  if (s.kind != 3)
+    return -ENOTSOCK;
+  if (s.shut_wr)
+    return -EPIPE;
+  if (s.pcb < 0)
+    return -ENOTCONN;
+  if (len > 0x7FFFFFFFUL)
+    return -EMSGSIZE;
+  int nonblock = s.nonblock || (flags & MSG_DONTWAIT) != 0;
+  uint64_t deadline = 0;
+  if (!nonblock && s.sndtimeo_ns)
+    deadline = clock_monotonic_ns() + s.sndtimeo_ns;
+  return tcp_write_ex(s.pcb, (void *)buf, (int)len, nonblock, deadline);
+}
+
+static int64_t tcp_recv_snap(const struct sock_snap *s, void *buf, size_t len,
+                             int flags, int has_deadline,
+                             uint64_t deadline_override) {
+  if (s->shut_rd)
+    return 0;
+  if (s->pcb < 0)
+    return -ENOTCONN;
+  if (flags & MSG_ERRQUEUE)
+    return -EAGAIN;
+  if (len > 0x7FFFFFFFUL)
+    return -EMSGSIZE;
+  if (len == 0)
+    return 0;
+  int nonblock = s->nonblock || (flags & MSG_DONTWAIT) != 0;
+  uint64_t deadline = 0;
+  if (has_deadline)
+    deadline = deadline_override;
+  else if (s->rcvtimeo_ns)
+    deadline = clock_monotonic_ns() + s->rcvtimeo_ns;
+  int peek = (flags & MSG_PEEK) != 0;
+  int waitall = (flags & MSG_WAITALL) != 0;
+  size_t done = 0;
+  while (done < len) {
+    int64_t ret;
+    if (peek)
+      ret = tcp_peek_ex(s->pcb, (uint8_t *)buf + done, (int)(len - done),
+                        nonblock, deadline);
+    else
+      ret = tcp_read_ex(s->pcb, (uint8_t *)buf + done, (int)(len - done),
+                        nonblock, deadline);
+    if (ret < 0)
+      return done ? (int64_t)done : ret;
+    if (ret == 0)
+      break;
+    done += (size_t)ret;
+    if (peek || !waitall)
+      break;
   }
+  return (int64_t)done;
+}
+
+int64_t sys_sendto(int fd, const void *buf, size_t len, int flags,
+                   const void *dest_addr, int addrlen) {
+  struct sock_snap s;
+  int rc = fd_snap(fd, &s);
+  if (rc < 0)
+    return rc;
+  if (s.kind == 3)
+    return tcp_send_fd(fd, buf, len, flags);
 
   if (dest_addr) {
     if (addrlen < (int)sizeof(struct sockaddr_in))
@@ -699,10 +807,13 @@ int64_t sys_sendto(int fd, const void *buf, size_t len, int flags,
 }
 
 static int64_t sock_recv_dgram(const struct sock_snap *s, void *buf, size_t len,
-                               int flags, struct recv_result *res) {
+                               int flags, struct recv_result *res,
+                               int has_deadline, uint64_t deadline_override) {
   int nonblock = s->nonblock || (flags & MSG_DONTWAIT) != 0;
   uint64_t deadline = 0;
-  if (s->rcvtimeo_ns)
+  if (has_deadline)
+    deadline = deadline_override;
+  else if (s->rcvtimeo_ns)
     deadline = clock_monotonic_ns() + s->rcvtimeo_ns;
   for (;;) {
     net_poll_rx();
@@ -754,15 +865,7 @@ int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,
   if (rc < 0)
     return rc;
   if (s.kind == 3) {
-    if (s.shut_rd)
-      return 0;
-    if (s.pcb < 0)
-      return -ENOTCONN;
-    int nonblock = s.nonblock || (flags & MSG_DONTWAIT) != 0;
-    uint64_t deadline = 0;
-    if (s.rcvtimeo_ns)
-      deadline = clock_monotonic_ns() + s.rcvtimeo_ns;
-    int64_t ret = tcp_read_ex(s.pcb, buf, (int)len, nonblock, deadline);
+    int64_t ret = tcp_recv_snap(&s, buf, len, flags, 0, 0);
     if (ret >= 0) {
       fill_sockaddr(src_addr, s.peer_ip, s.peer_port);
       if (addrlen)
@@ -772,7 +875,7 @@ int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,
   }
   struct recv_result res;
   memset(&res, 0, sizeof(res));
-  int64_t ret = sock_recv_dgram(&s, buf, len, flags, &res);
+  int64_t ret = sock_recv_dgram(&s, buf, len, flags, &res, 0, 0);
   if (ret >= 0) {
     fill_sockaddr(src_addr, res.src_ip, res.src_port);
     if (addrlen)
@@ -853,9 +956,12 @@ int64_t sys_accept4(int fd, void *addr, int *addrlen, int flags) {
     return -EINVAL;
   }
   int listen_pcb = fdt[fd].tcp_pcb;
+  int nonblock = (fdt[fd].flags & O_NONBLOCK) != 0;
   spin_unlock_irqrestore(fd_lock_of(tgid), fl);
   if (listen_pcb < 0)
     return -EINVAL;
+  if (nonblock && !tcp_listen_readable(listen_pcb))
+    return -EAGAIN;
 
   int pcb_idx = tcp_accept(listen_pcb);
   if (pcb_idx < 0)
@@ -911,16 +1017,7 @@ int64_t sys_tcp_read(int fd, void *buf, size_t len) {
     return rc;
   if (s.kind != 3)
     return -ENOTSOCK;
-  if (s.shut_rd)
-    return 0;
-  if (s.pcb < 0)
-    return -ENOTCONN;
-  if (len > 0x7FFFFFFFUL)
-    return -EINVAL;
-  uint64_t deadline = 0;
-  if (s.rcvtimeo_ns)
-    deadline = clock_monotonic_ns() + s.rcvtimeo_ns;
-  return tcp_read_ex(s.pcb, buf, (int)len, s.nonblock, deadline);
+  return tcp_recv_snap(&s, buf, len, 0, 0, 0);
 }
 
 int64_t sys_tcp_write(int fd, const void *buf, size_t len) {
@@ -928,17 +1025,7 @@ int64_t sys_tcp_write(int fd, const void *buf, size_t len) {
     return -EBADF;
   if (len > 0x7FFFFFFFUL)
     return -EINVAL;
-  struct sock_snap s;
-  int rc = fd_snap(fd, &s);
-  if (rc < 0)
-    return rc;
-  if (s.kind != 3)
-    return -ENOTSOCK;
-  if (s.shut_wr)
-    return -EPIPE;
-  if (s.pcb < 0)
-    return -ENOTCONN;
-  return tcp_write(s.pcb, (void *)buf, (int)len);
+  return tcp_send_fd(fd, buf, len, 0);
 }
 
 int64_t sys_connect(int fd, const void *addr, int addrlen) {
@@ -990,6 +1077,11 @@ int64_t sys_connect(int fd, const void *addr, int addrlen) {
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return -EOPNOTSUPP;
   }
+  if (e->sock_connected) {
+    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+    return -EISCONN;
+  }
+  int nonblock = (e->flags & O_NONBLOCK) != 0;
   int local_port = kind == 3 ? str_to_port(e->path + 9) : 0;
   spin_unlock_irqrestore(fd_lock_of(tgid), fl);
 
@@ -999,6 +1091,7 @@ int64_t sys_connect(int fd, const void *addr, int addrlen) {
   int pcb_idx = tcp_connect(dst_ip, dst_port, (uint16_t)local_port);
   if (pcb_idx < 0)
     return pcb_idx;
+  int lp = tcp_local_port(pcb_idx);
   spin_lock_irqsave(fd_lock_of(tgid), &fl);
   if (!fdt[fd].used) {
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
@@ -1010,7 +1103,11 @@ int64_t sys_connect(int fd, const void *addr, int addrlen) {
   fdt[fd].sock_peer_ip = dst_ip;
   fdt[fd].sock_peer_port = dst_port;
   fdt[fd].sock_error = 0;
+  if (lp > 0)
+    update_port_path(&fdt[fd], 3, (uint16_t)lp);
   spin_unlock_irqrestore(fd_lock_of(tgid), fl);
+  if (nonblock)
+    return -EINPROGRESS;
   int wait_ret = tcp_wait_connect(pcb_idx);
   if (wait_ret < 0) {
     tcp_close(pcb_idx);
@@ -1022,13 +1119,6 @@ int64_t sys_connect(int fd, const void *addr, int addrlen) {
     }
     spin_unlock_irqrestore(fd_lock_of(tgid), fl);
     return wait_ret;
-  }
-  int lp = tcp_local_port(pcb_idx);
-  if (lp > 0) {
-    spin_lock_irqsave(fd_lock_of(tgid), &fl);
-    if (fdt[fd].used && fdt[fd].tcp_pcb == pcb_idx)
-      update_port_path(&fdt[fd], 3, (uint16_t)lp);
-    spin_unlock_irqrestore(fd_lock_of(tgid), fl);
   }
   return 0;
 }
@@ -1139,10 +1229,16 @@ int64_t sys_getsockopt(int fd, int level, int optname, void *optval,
       vlen = (int)sizeof(tv);
       break;
     }
-    case SO_ERROR:
+    case SO_ERROR: {
+      int terr = 0;
+      if (kind == 3 && e->tcp_pcb >= 0)
+        terr = tcp_take_error(e->tcp_pcb);
       ival = e->sock_error;
       e->sock_error = 0;
+      if (!ival)
+        ival = terr;
       break;
+    }
     case SO_TYPE:
       ival = kind == 3 ? SOCK_STREAM : SOCK_DGRAM;
       break;
@@ -1226,6 +1322,11 @@ int64_t sys_getsockopt(int fd, int level, int optname, void *optval,
   return 0;
 }
 
+struct mmsghdr {
+  struct msghdr msg_hdr;
+  unsigned int msg_len;
+};
+
 int64_t sys_sendmsg(int fd, const void *m, int flags) {
   const struct msghdr *msg = m;
   if (!msg)
@@ -1234,6 +1335,8 @@ int64_t sys_sendmsg(int fd, const void *m, int flags) {
   int rc = fd_snap(fd, &s);
   if (rc < 0)
     return rc;
+  if (msg->msg_iovlen > 1024)
+    return -EMSGSIZE;
   size_t limit = s.kind == 3 ? 65536 : 1458;
   size_t total = 0;
   for (size_t i = 0; i < msg->msg_iovlen; i++) {
@@ -1256,19 +1359,34 @@ int64_t sys_sendmsg(int fd, const void *m, int flags) {
   const void *dest = msg->msg_name;
   int destlen = msg->msg_namelen;
   int64_t ret;
-  if (s.kind == 3) {
-    if (total > 0x7FFFFFFFUL)
-      ret = -EMSGSIZE;
-    else
-      ret = sys_tcp_write(fd, (const char *)buf, total);
-  } else {
+  if (s.kind == 3)
+    ret = tcp_send_fd(fd, buf, total, flags);
+  else
     ret = sys_sendto(fd, buf, total, flags, dest, destlen);
-  }
   kfree(buf);
   return ret;
 }
 
-int64_t sys_recvmsg(int fd, void *m, int flags) {
+int64_t sys_sendmmsg(int fd, void *msgvec, unsigned int vlen, int flags) {
+  struct mmsghdr *vec = msgvec;
+  if (vlen > 1024)
+    return -EINVAL;
+  if (vlen && !vec)
+    return -EFAULT;
+  unsigned int done = 0;
+  for (; done < vlen; done++) {
+    int64_t ret = sys_sendmsg(fd, &vec[done].msg_hdr, flags);
+    if (ret < 0)
+      return done ? (int64_t)done : ret;
+    vec[done].msg_len = (unsigned int)ret;
+    if (flags & MSG_WAITFORONE)
+      flags |= MSG_DONTWAIT;
+  }
+  return (int64_t)done;
+}
+
+static int64_t recvmsg_impl(int fd, void *m, int flags, int has_deadline,
+                            uint64_t deadline_override) {
   struct msghdr *msg = m;
   if (!msg)
     return -EFAULT;
@@ -1276,30 +1394,37 @@ int64_t sys_recvmsg(int fd, void *m, int flags) {
   int rc = fd_snap(fd, &s);
   if (rc < 0)
     return rc;
+  if (msg->msg_iovlen > 1024)
+    return -EMSGSIZE;
   if (s.kind == 3) {
-    if (s.shut_rd)
+    if (s.shut_rd) {
+      msg->msg_controllen = 0;
+      msg->msg_flags = 0;
       return 0;
+    }
     if (s.pcb < 0)
       return -ENOTCONN;
     if (flags & MSG_ERRQUEUE)
       return -EAGAIN;
     size_t total = 0;
-    for (size_t i = 0; i < msg->msg_iovlen; i++)
-      total += msg->msg_iov[i].iov_len;
+    for (size_t i = 0; i < msg->msg_iovlen; i++) {
+      size_t n = msg->msg_iov[i].iov_len;
+      if (n > 16384 - total) {
+        total = 16384;
+        break;
+      }
+      total += n;
+    }
     if (total == 0) {
       msg->msg_controllen = 0;
       msg->msg_flags = 0;
       return 0;
     }
-    size_t cap = total > 16384 ? 16384 : total;
-    uint8_t *buf = kmalloc(cap);
+    uint8_t *buf = kmalloc(total);
     if (!buf)
       return -ENOMEM;
-    int nonblock = s.nonblock || (flags & MSG_DONTWAIT) != 0;
-    uint64_t deadline = 0;
-    if (s.rcvtimeo_ns)
-      deadline = clock_monotonic_ns() + s.rcvtimeo_ns;
-    int64_t ret = tcp_read_ex(s.pcb, buf, (int)cap, nonblock, deadline);
+    int64_t ret = tcp_recv_snap(&s, buf, total, flags, has_deadline,
+                                deadline_override);
     if (ret > 0)
       ret = copy_to_iov(msg->msg_iov, msg->msg_iovlen, buf, (int)ret);
     if (ret >= 0)
@@ -1320,7 +1445,8 @@ int64_t sys_recvmsg(int fd, void *m, int flags) {
     return -ENOMEM;
   struct recv_result res;
   memset(&res, 0, sizeof(res));
-  int64_t ret = sock_recv_dgram(&s, buf, cap, flags, &res);
+  int64_t ret = sock_recv_dgram(&s, buf, cap, flags, &res, has_deadline,
+                                deadline_override);
   if (ret > 0)
     ret = copy_to_iov(msg->msg_iov, msg->msg_iovlen, buf, (int)ret);
   if (ret >= 0) {
@@ -1360,6 +1486,46 @@ int64_t sys_recvmsg(int fd, void *m, int flags) {
   }
   kfree(buf);
   return ret;
+}
+
+int64_t sys_recvmsg(int fd, void *m, int flags) {
+  return recvmsg_impl(fd, m, flags, 0, 0);
+}
+
+int64_t sys_recvmmsg(int fd, void *msgvec, unsigned int vlen, int flags,
+                     const void *timeout) {
+  struct mmsghdr *vec = msgvec;
+  if (vlen > 1024)
+    return -EINVAL;
+  if (vlen && !vec)
+    return -EFAULT;
+  int has_deadline = 0;
+  uint64_t deadline = 0;
+  if (timeout) {
+    struct timespec ts;
+    memcpy(&ts, timeout, sizeof(ts));
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
+      return -EINVAL;
+    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL +
+                  (uint64_t)ts.tv_nsec;
+    has_deadline = 1;
+    deadline = clock_monotonic_ns() + ns;
+  }
+  unsigned int done = 0;
+  for (; done < vlen; done++) {
+    int64_t ret = recvmsg_impl(fd, &vec[done].msg_hdr, flags, has_deadline,
+                               deadline);
+    if (ret < 0) {
+      if (done &&
+          (ret == -EAGAIN || ret == -EINTR || ret == -ETIMEDOUT))
+        break;
+      return done ? (int64_t)done : ret;
+    }
+    vec[done].msg_len = (unsigned int)ret;
+    if (flags & MSG_WAITFORONE)
+      flags |= MSG_DONTWAIT;
+  }
+  return (int64_t)done;
 }
 
 int64_t sys_shutdown(int fd, int how) {

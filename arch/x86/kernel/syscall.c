@@ -82,6 +82,8 @@ extern int64_t sys_sendto(int, const void *, size_t, int, const void *, int);
 extern int64_t sys_recvfrom(int, void *, size_t, int, void *, int *);
 extern int64_t sys_sendmsg(int, const void *, int);
 extern int64_t sys_recvmsg(int, void *, int);
+extern int64_t sys_sendmmsg(int, void *, unsigned int, int);
+extern int64_t sys_recvmmsg(int, void *, unsigned int, int, const void *);
 extern int64_t sys_getsockname(int, void *, int *);
 extern int64_t sys_getpeername(int, void *, int *);
 extern int64_t sys_getsockopt(int, int, int, void *, int *);
@@ -94,6 +96,7 @@ extern int64_t sys_tcp_write(int, const void *, size_t);
 extern int64_t sys_shutdown(int, int);
 extern int net_socket_readable(int fd);
 extern int net_socket_writable(int fd);
+extern int net_socket_events(int fd);
 extern void net_poll_rx(void);
 extern int tcp_get_pcb(int fd);
 extern int tcp_readable(int pcb_idx);
@@ -3165,6 +3168,7 @@ static int64_t sys_getcwd(char *buf, size_t size) {
 #define TIOCGPTN     0x80045430
 #define TIOCSPTLCK   0x40045431
 #define FIONREAD     0x541B
+#define FIONBIO      0x5421
 
 struct kernel_sockaddr_in {
   uint16_t family;
@@ -3213,6 +3217,19 @@ static int64_t sys_ioctl(int fd, unsigned long req, void *arg) {
   if (!fdtables[pid][fd].used) {
     spin_unlock_irqrestore(fd_lock_of(pid), flags);
     return -EBADF;
+  }
+  if (req == FIONBIO) {
+    if (!arg || !access_ok(arg, sizeof(int))) {
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      return -EFAULT;
+    }
+    int v = *(int *)arg;
+    if (v)
+      fdtables[pid][fd].flags |= O_NONBLOCK;
+    else
+      fdtables[pid][fd].flags &= ~O_NONBLOCK;
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return 0;
   }
   struct tty *tty = (struct tty *)fdtables[pid][fd].f.tty;
   spin_unlock_irqrestore(fd_lock_of(pid), flags);
@@ -3721,11 +3738,25 @@ static short fd_poll_events(int fd, short events) {
     return POLLNVAL;
   int pid = fd_tgid();
   uint64_t flags;
+  char path[128];
   spin_lock_irqsave(fd_lock_of(pid), &flags);
-  int used = fdtables[pid][fd].used;
-  spin_unlock_irqrestore(fd_lock_of(pid), flags);
-  if (!used)
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
     return POLLNVAL;
+  }
+  copy_str(path, fdtables[pid][fd].path, 128);
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+#ifdef CONFIG_NET
+  if (strncmp(path, "/net/", 5) == 0) {
+    short raw = (short)net_socket_events(fd);
+    short r = raw & (POLLERR | POLLHUP);
+    if ((events & POLLIN) && (raw & POLLIN))
+      r |= POLLIN;
+    if ((events & POLLOUT) && (raw & POLLOUT))
+      r |= POLLOUT;
+    return r;
+  }
+#endif
   short r = 0;
   if ((events & (POLLIN | POLLHUP)) && fd_readable(fd))
     r |= POLLIN;
@@ -4390,6 +4421,12 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_sendmsg((int)r->rdi, (const void *)r->rsi, (int)r->rdx);
   case 47:
     return sys_recvmsg((int)r->rdi, (void *)r->rsi, (int)r->rdx);
+  case 299:
+    return sys_recvmmsg((int)r->rdi, (void *)r->rsi, (unsigned int)r->rdx,
+                        (int)r->r10, (const void *)r->r8);
+  case 307:
+    return sys_sendmmsg((int)r->rdi, (void *)r->rsi, (unsigned int)r->rdx,
+                        (int)r->r10);
   case 48:
     return sys_shutdown((int)r->rdi, (int)r->rsi);
   case 49:
