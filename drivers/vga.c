@@ -113,10 +113,21 @@ void vga_putc(char c) {
     }
     
     if (c == 'J') {
-      if (ansi_cur == 2 || (ansi_pidx > 0 && ansi_params[0] == 2)) {
-        for (int i = 0; i < VGA_W * VGA_H; i++) vga_mem[i] = entry(' ');
-        row = 0; col = 0; vga_update_cursor();
+      int mode = ansi_pidx > 0 ? ansi_params[0] : ansi_cur;
+      int start = row * VGA_W + col;
+      int total = VGA_W * VGA_H;
+      if (start < 0) start = 0;
+      if (start > total) start = total;
+      if (mode == 0) {
+        for (int i = start; i < total; i++) vga_mem[i] = entry(' ');
+      } else if (mode == 1) {
+        int end = start < total ? start : total - 1;
+        for (int i = 0; i <= end; i++) vga_mem[i] = entry(' ');
+      } else if (mode == 2) {
+        for (int i = 0; i < total; i++) vga_mem[i] = entry(' ');
+        row = 0; col = 0;
       }
+      vga_update_cursor();
       ansi_state = 0;
       return;
     }

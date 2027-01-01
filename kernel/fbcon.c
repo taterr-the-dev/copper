@@ -108,11 +108,34 @@ void fbcon_putc(char c) {
       return;
     }
     
-    if (c == 'J') { 
-      if (ansi_cur == 2 || (ansi_pidx > 0 && ansi_params[0] == 2)) { 
-        memset(fb_base, 0, fb_pitch * fb_height); fb_cx = 0; fb_cy = 0; 
-      } 
-      ansi_state = 0; return; 
+    if (c == 'J') {
+      int mode = ansi_pidx > 0 ? ansi_params[0] : ansi_cur;
+      uint64_t total = fb_pitch * fb_height;
+      if (mode == 0) {
+        int x = fb_cx < 0 ? 0 : fb_cx;
+        int y = fb_cy < 0 ? 0 : fb_cy;
+        if (x > (int)fb_width) x = (int)fb_width;
+        if (y < (int)fb_height) {
+          uint64_t off = (uint64_t)y * fb_pitch + (uint64_t)x * 4;
+          if (off < total) memset(fb_base + off, 0, total - off);
+        }
+      } else if (mode == 1) {
+        int x = fb_cx + CHAR_STEP;
+        int y = fb_cy + LINE_STEP;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x > (int)fb_width) x = (int)fb_width;
+        if (y > (int)fb_height) y = (int)fb_height;
+        uint64_t end = (uint64_t)y * fb_pitch + (uint64_t)x * 4;
+        if (end > total) end = total;
+        memset(fb_base, 0, end);
+      } else if (mode == 2) {
+        memset(fb_base, 0, total);
+        fb_cx = 0;
+        fb_cy = 0;
+      }
+      ansi_state = 0;
+      return;
     }
     
     if (c == 'H') {
