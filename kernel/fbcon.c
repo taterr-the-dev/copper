@@ -18,6 +18,9 @@ static int fb_ready = 0;
 
 static uint32_t fg_color = 0xFFFFFFFF;
 static uint32_t bg_color = 0x00000000;
+static int saved_fb_cx = 0, saved_fb_cy = 0;
+static uint32_t saved_fg_color = 0xFFFFFFFF;
+static uint32_t saved_bg_color = 0x00000000;
 static int ansi_state = 0;
 static int ansi_params[4];
 static int ansi_pidx = 0;
@@ -49,6 +52,10 @@ void fbcon_init(uint64_t va, uint64_t width, uint64_t height, uint64_t pitch) {
   fb_ready = 1;
   fb_cx = 0;
   fb_cy = 0;
+  saved_fb_cx = 0;
+  saved_fb_cy = 0;
+  saved_fg_color = 0xFFFFFFFF;
+  saved_bg_color = 0x00000000;
 }
 
 void fb_draw_pixel(int x, int y, uint32_t color) {
@@ -89,6 +96,8 @@ void fbcon_putc(char c) {
     if (c == '\033') { ansi_state = 1; return; }
   } else if (ansi_state == 1) {
     if (c == '[') { ansi_state = 2; ansi_pidx = 0; ansi_cur = 0; ansi_params[0] = 0; return; }
+    if (c == '7') { saved_fb_cx = fb_cx; saved_fb_cy = fb_cy; saved_fg_color = fg_color; saved_bg_color = bg_color; ansi_state = 0; return; }
+    if (c == '8') { fb_cx = saved_fb_cx; fb_cy = saved_fb_cy; fg_color = saved_fg_color; bg_color = saved_bg_color; ansi_state = 0; return; }
     ansi_state = 0;
   } else if (ansi_state == 2) {
     if (c >= '0' && c <= '9') { ansi_cur = ansi_cur * 10 + (c - '0'); return; }

@@ -27,6 +27,8 @@ static void vga_update_cursor(void) {
 }
 
 static uint8_t vga_color = 0x0F;
+static int saved_row = 0, saved_col = 0;
+static uint8_t saved_vga_color = 0x0F;
 static int ansi_state = 0;
 
 static uint8_t get_ansi_vga_color(int code) {
@@ -68,6 +70,9 @@ void vga_init(void) {
     vga_mem[i] = entry(' ');
   row = 0;
   col = 0;
+  saved_row = 0;
+  saved_col = 0;
+  saved_vga_color = 0x0F;
   vga_update_cursor();
 }
 void vga_putc(char c) {
@@ -76,6 +81,8 @@ void vga_putc(char c) {
   } else if (ansi_state == 1) {
     if (c == '[') { ansi_state = 2; ansi_pidx = 0; ansi_cur = 0; ansi_params[0] = 0; return; }
     if (c == '?') { ansi_state = 3; return; }
+    if (c == '7') { saved_row = row; saved_col = col; saved_vga_color = vga_color; ansi_state = 0; return; }
+    if (c == '8') { row = saved_row; col = saved_col; vga_color = saved_vga_color; ansi_state = 0; vga_update_cursor(); return; }
     ansi_state = 0;
   } else if (ansi_state == 2) {
     if (c >= '0' && c <= '9') { ansi_cur = ansi_cur * 10 + (c - '0'); return; }
