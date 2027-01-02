@@ -281,6 +281,24 @@ static int tmp_mount(struct blkdev *d, void **sbp) {
   return 0;
 }
 
+static int tmp_statfs(void *sb, struct kstatfs *out) {
+  (void)sb;
+  int used = 0;
+  for (int i = 0; i < MAXT; i++)
+    if (tfs[i].used)
+      used++;
+  out->type = 0x01021994;
+  out->bsize = 4096;
+  out->frsize = 4096;
+  out->blocks = 1024;
+  out->bfree = 1024;
+  out->bavail = 1024;
+  out->files = MAXT;
+  out->ffree = MAXT - used;
+  out->namelen = 255;
+  return 0;
+}
+
 struct fs_ops tmp_fs = {
   .name = "tmpfs",
   .mount = tmp_mount,
@@ -292,5 +310,6 @@ struct fs_ops tmp_fs = {
   .mkdir = tmp_mkdir,
   .rmdir = tmp_rmdir,
   .readlink = tmp_readlink_path,
-  .symlink = tmp_symlink_path
+  .symlink = tmp_symlink_path,
+  .statfs = tmp_statfs
 };

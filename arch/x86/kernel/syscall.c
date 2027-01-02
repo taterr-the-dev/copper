@@ -57,9 +57,12 @@ int console_tty_write(struct tty *t, const char *b, size_t l) {
 #define O_CLOEXEC  02000000
 #define O_NONBLOCK 0x800
 #define O_NOFOLLOW 0x20000
+#define O_DIRECTORY 00200000
+#define O_TMPFILE (020000000 | O_DIRECTORY)
 #define AT_FDCWD -100
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR 0x200
+#define AT_SYMLINK_FOLLOW 0x400
 #define FD_CLOEXEC 1
 #define F_DUPFD         0
 #define F_GETFD         1
@@ -1227,6 +1230,9 @@ void setup_std_fds(int pid) {
 static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
   (void)mo;
 
+  if ((fl & O_TMPFILE) == O_TMPFILE)
+    return -EOPNOTSUPP;
+
   char full_path[256];
   int nofollow = (fl & O_NOFOLLOW) != 0;
   int excl = (fl & O_CREAT) && (fl & O_EXCL);
@@ -1299,6 +1305,16 @@ static int64_t sys_openat(int dfd, const char *p, int fl, int mo) {
   int or = vfs_open_resolved(full_path, &ne.f);
   if (or)
     return or;
+
+  int is_dir = (ne.f.mode & 0170000) == 0040000;
+  if ((fl & O_DIRECTORY) && !is_dir) {
+    vfs_close(&ne.f);
+    return -ENOTDIR;
+  }
+  if (is_dir && (fl & 3) != 0) {
+    vfs_close(&ne.f);
+    return -EISDIR;
+  }
 
   int am = 4;
   if ((fl & 3) == 1)
@@ -1781,6 +1797,63 @@ static int64_t sys_fstatfd(int fd, void *st) {
   for (int i = 0; i < 144; i++)
     ((uint8_t *)st)[i] = k_st[i];
   return 0;
+}
+
+static int64_t write_statfs_user(void *buf, const struct kstatfs *ks) {
+  if (!buf || !access_ok(buf, 120))
+    return -EFAULT;
+  uint8_t k[120];
+  memset(k, 0, sizeof(k));
+  memcpy(k + 0, &ks->type, 8);
+  memcpy(k + 8, &ks->bsize, 8);
+  memcpy(k + 16, &ks->blocks, 8);
+  memcpy(k + 24, &ks->bfree, 8);
+  memcpy(k + 32, &ks->bavail, 8);
+  memcpy(k + 40, &ks->files, 8);
+  memcpy(k + 48, &ks->ffree, 8);
+  memcpy(k + 56, &ks->fsid, 8);
+  memcpy(k + 64, &ks->namelen, 8);
+  memcpy(k + 72, &ks->frsize, 8);
+  memcpy(k + 80, &ks->flags, 8);
+  for (int i = 0; i < 120; i++)
+    ((uint8_t *)buf)[i] = k[i];
+  return 0;
+}
+
+static int64_t sys_statfs(const char *path, void *buf) {
+  if (!buf || !access_ok(buf, 120))
+    return -EFAULT;
+  char abs_path[256];
+  int64_t rr = resolve_user_at(AT_FDCWD, path, VFS_FOLLOW, abs_path,
+                               sizeof(abs_path));
+  if (rr)
+    return rr;
+  struct kstatfs ks;
+  int r = vfs_statfs(abs_path, &ks);
+  if (r)
+    return r;
+  return write_statfs_user(buf, &ks);
+}
+
+static int64_t sys_fstatfs(int fd, void *buf) {
+  if (!buf || !access_ok(buf, 120))
+    return -EFAULT;
+  if (fd < 0 || fd >= MAXFD)
+    return -EBADF;
+  int pid = fd_tgid();
+  uint64_t flags;
+  spin_lock_irqsave(fd_lock_of(pid), &flags);
+  if (!fdtables[pid][fd].used) {
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return -EBADF;
+  }
+  struct fs_file f = fdtables[pid][fd].f;
+  spin_unlock_irqrestore(fd_lock_of(pid), flags);
+  struct kstatfs ks;
+  int r = vfs_fstatfs(&f, &ks);
+  if (r)
+    return r;
+  return write_statfs_user(buf, &ks);
 }
 
 static int64_t sys_writevfd(int fd, const struct iovec *iov, int c) {
@@ -2650,6 +2723,27 @@ static int64_t sys_symlinkat(const char *target, int dfd, const char *linkpath) 
 
 static int64_t sys_symlink(const char *target, const char *linkpath) {
   return sys_symlinkat(target, AT_FDCWD, linkpath);
+}
+
+static int64_t sys_linkat(int olddfd, const char *oldpath, int newdfd,
+                          const char *newpath, int flags) {
+  if (flags & ~AT_SYMLINK_FOLLOW)
+    return -EINVAL;
+  char old_abs[256], new_abs[256];
+  int oflags = (flags & AT_SYMLINK_FOLLOW) ? VFS_FOLLOW : 0;
+  int64_t rr = resolve_user_at(olddfd, oldpath, oflags, old_abs,
+                               sizeof(old_abs));
+  if (rr)
+    return rr;
+  rr = resolve_user_at(newdfd, newpath, VFS_ALLOW_MISSING, new_abs,
+                       sizeof(new_abs));
+  if (rr)
+    return rr;
+  return vfs_link(old_abs, new_abs);
+}
+
+static int64_t sys_link(const char *oldpath, const char *newpath) {
+  return sys_linkat(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
 }
 static int64_t sys_syslog(int type, char *buf, int len) {
   switch (type) {
@@ -3558,15 +3652,17 @@ static int64_t sys_getrusage(int who, struct rusage *usage) {
   return 0;
 }
 
-static int64_t sys_rename(const char *oldpath, const char *newpath) {
+static int64_t sys_renameat2(int olddfd, const char *oldpath, int newdfd,
+                             const char *newpath, unsigned int flags) {
     if (!oldpath || !newpath) return -EFAULT;
+    if (flags) return -EINVAL;
 
     char old_res[256], new_res[256];
-    int64_t rr = resolve_user_at(AT_FDCWD, oldpath, 0, old_res,
+    int64_t rr = resolve_user_at(olddfd, oldpath, 0, old_res,
                                  sizeof(old_res));
     if (rr)
         return rr;
-    rr = resolve_user_at(AT_FDCWD, newpath, VFS_ALLOW_MISSING, new_res,
+    rr = resolve_user_at(newdfd, newpath, VFS_ALLOW_MISSING, new_res,
                          sizeof(new_res));
     if (rr)
         return rr;
@@ -3612,17 +3708,13 @@ fallback_copy_delete: {
 }
 }
 
-static int64_t sys_renameat(int olddfd, const char *oldpath, int newdfd, const char *newpath) {
-    (void)olddfd;
-    (void)newdfd;
-    return sys_rename(oldpath, newpath);
+static int64_t sys_renameat(int olddfd, const char *oldpath, int newdfd,
+                            const char *newpath) {
+    return sys_renameat2(olddfd, oldpath, newdfd, newpath, 0);
 }
 
-static int64_t sys_renameat2(int olddfd, const char *oldpath, int newdfd, const char *newpath, unsigned int flags) {
-    (void)olddfd;
-    (void)newdfd;
-    (void)flags;
-    return sys_rename(oldpath, newpath);
+static int64_t sys_rename(const char *oldpath, const char *newpath) {
+    return sys_renameat2(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
 }
 
 static int64_t sys_reboot(int magic1, int magic2, int cmd, void *arg) {
@@ -4286,6 +4378,13 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_mkdirat((int)r->rdi, (const char *)r->rsi, (uint32_t)r->rdx);
   case 88:
     return sys_symlink((const char *)r->rdi, (const char *)r->rsi);
+  case 137:
+    return sys_statfs((const char *)r->rdi, (void *)r->rsi);
+  case 138:
+    return sys_fstatfs((int)r->rdi, (void *)r->rsi);
+  case 265:
+    return sys_linkat((int)r->rdi, (const char *)r->rsi, (int)r->rdx,
+                      (const char *)r->r10, (int)r->r8);
   case 266:
     return sys_symlinkat((const char *)r->rdi, (int)r->rsi,
                          (const char *)r->rdx);
@@ -4494,6 +4593,8 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
     return sys_chdir((const char *)r->rdi);
   case 82:
     return sys_rename((const char *)r->rdi, (const char *)r->rsi);
+  case 86:
+    return sys_link((const char *)r->rdi, (const char *)r->rsi);
   case 264:
     return sys_renameat((int)r->rdi, (const char *)r->rsi, (int)r->rdx, (const char *)r->r10);
   case 316:

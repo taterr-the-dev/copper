@@ -34,6 +34,20 @@ struct fs_dirent {
     uint32_t gid;
 };
 
+struct kstatfs {
+    uint64_t type;
+    uint64_t bsize;
+    uint64_t blocks;
+    uint64_t bfree;
+    uint64_t bavail;
+    uint64_t files;
+    uint64_t ffree;
+    uint64_t fsid;
+    uint64_t namelen;
+    uint64_t frsize;
+    uint64_t flags;
+};
+
 struct fs_ops {
     const char *name;
     int (*mount)(struct blkdev *dev, void **sb);
@@ -50,6 +64,8 @@ struct fs_ops {
     int (*truncate)(struct fs_file *f, uint64_t length);
     int (*rename)(void *sb, const char *oldpath, const char *newpath);
     int (*symlink)(void *sb, const char *path, const char *target);
+    int (*link)(void *sb, const char *oldpath, const char *newpath);
+    int (*statfs)(void *sb, struct kstatfs *out);
 };
 
 struct mount_point {
@@ -85,6 +101,9 @@ int vfs_mkdir(const char *path, uint32_t mode);
 int vfs_rmdir(const char *path);
 int vfs_readlink(const char *path, char *buf, size_t bufsz);
 int vfs_symlink(const char *path, const char *target);
+int vfs_link(const char *oldpath, const char *newpath);
+int vfs_statfs(const char *path, struct kstatfs *out);
+int vfs_fstatfs(struct fs_file *f, struct kstatfs *out);
 
 int vfs_check_perm(struct fs_file *f, int access_mode);
 

@@ -38,11 +38,15 @@
 #define SYS_GETCWD 79
 #define SYS_CHDIR 80
 #define SYS_MKDIR 83
-#define SYS_SYMLINK 88
 #define SYS_RMDIR 84
+#define SYS_LINK 86
 #define SYS_UNLINK 87
+#define SYS_SYMLINK 88
 #define SYS_GETTIMEOFDAY 96
+#define SYS_STATFS 137
+#define SYS_FSTATFS 138
 #define SYS_MKDIRAT 258
+#define SYS_LINKAT 265
 #define SYS_SYMLINKAT 266
 #define SYS_READLINKAT 267
 #define SYS_GETUID 102

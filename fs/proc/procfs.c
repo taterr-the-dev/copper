@@ -572,6 +572,17 @@ static int proc_readlink(void *sb, const char *path, char *buf, size_t bufsz) {
 
 static int proc_mount(struct blkdev *d, void **sbp) { (void)d; *sbp = 0; return 0; }
 
+static int proc_statfs(void *sb, struct kstatfs *out) {
+    (void)sb;
+    out->type = 0x9fa0;
+    out->bsize = 4096;
+    out->frsize = 4096;
+    out->files = 1024;
+    out->ffree = 1024;
+    out->namelen = 255;
+    return 0;
+}
+
 struct fs_ops proc_fs = {
     .name = "procfs",
     .mount = proc_mount,
@@ -579,5 +590,6 @@ struct fs_ops proc_fs = {
     .read = proc_read,
     .close = proc_close,
     .readdir = proc_readdir,
-    .readlink = proc_readlink
+    .readlink = proc_readlink,
+    .statfs = proc_statfs
 };

@@ -842,6 +842,41 @@ int ext_symlink(void *sbp, const char *path, const char *target)
     return 0;
 }
 
+int ext_link(void *sbp, const char *oldpath, const char *newpath)
+{
+    struct ext_sb *s = sbp;
+    uint32_t ino = ext_resolve(s, oldpath);
+    if (!ino)
+        return -ENOENT;
+    uint8_t in[EXT_INODE_MAX];
+    if (ext_read_inode(s, ino, in))
+        return -EIO;
+    uint16_t mode = ext_rd16(in);
+    if ((mode & EXT_S_IFMT) == EXT_S_IFDIR)
+        return -EPERM;
+    uint32_t dir;
+    char name[256];
+    int r = resolve_parent(s, newpath, &dir, name);
+    if (r)
+        return r;
+    if (!name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return -EEXIST;
+    uint32_t ex;
+    if (dir_find(s, dir, name, strlen(name), &ex, 0) == 0)
+        return -EEXIST;
+    if (ext_rd16(in + 26) >= 65000)
+        return -EMLINK;
+    r = add_dirent(s, dir, name, ino, mode_ft(s, mode));
+    if (r)
+        return r;
+    nlink_inc(s, in);
+    if (ext_write_inode(s, ino, in)) {
+        remove_dirent(s, dir, name);
+        return -EIO;
+    }
+    return 0;
+}
+
 int ext_unlink(void *sbp, const char *path)
 {
     struct ext_sb *s = sbp;

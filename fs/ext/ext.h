@@ -166,6 +166,8 @@ int64_t ext_write(struct fs_file *f, const void *buf, size_t len);
 int ext_create(void *sbp, const char *path);
 int ext_readdir(void *sbp, const char *path, int idx, struct fs_dirent *out);
 int ext_unlink(void *sbp, const char *path);
+int ext_link(void *sbp, const char *oldpath, const char *newpath);
+int ext_statfs(void *sbp, struct kstatfs *out);
 int ext_mkdir(void *sbp, const char *path, uint32_t mode);
 int ext_rmdir(void *sbp, const char *path);
 int ext_readlink(void *sbp, const char *path, char *buf, size_t bufsz);

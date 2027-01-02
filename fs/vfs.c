@@ -510,6 +510,8 @@ int64_t vfs_read(struct fs_file *f, void *out, size_t len) {
 }
 
 int64_t vfs_write(struct fs_file *f, const void *in, size_t len) {
+  if (!f || (f->mode & 0170000) == 0040000)
+    return -EISDIR;
   if (!f->ops || !f->ops->write) {
     return -EPERM;
   }
@@ -653,6 +655,50 @@ int vfs_symlink(const char *path, const char *target) {
 
   const char *rel_path = get_relative_path(path, mp);
   return mp->ops->symlink(mp->sb, rel_path, target);
+}
+
+int vfs_link(const char *oldpath, const char *newpath) {
+  if (istmp(oldpath) || istmp(newpath)) {
+    if (istmp(oldpath) != istmp(newpath))
+      return -EXDEV;
+    if (!tmp_fs.link)
+      return -EOPNOTSUPP;
+    return tmp_fs.link(0, oldpath, newpath);
+  }
+  if (isproc(oldpath) || isproc(newpath))
+    return -EPERM;
+
+  struct mount_point *omp = find_mount(oldpath);
+  struct mount_point *nmp = find_mount(newpath);
+  if (!omp || !nmp)
+    return -ENOENT;
+  if (omp != nmp)
+    return -EXDEV;
+  if (!omp->ops->link)
+    return -EOPNOTSUPP;
+
+  const char *old_rel = get_relative_path(oldpath, omp);
+  const char *new_rel = get_relative_path(newpath, nmp);
+  return omp->ops->link(omp->sb, old_rel, new_rel);
+}
+
+int vfs_fstatfs(struct fs_file *f, struct kstatfs *out) {
+  if (!f || !f->ops || !out)
+    return -EINVAL;
+  memset(out, 0, sizeof(*out));
+  if (!f->ops->statfs)
+    return -EOPNOTSUPP;
+  return f->ops->statfs(f->sb, out);
+}
+
+int vfs_statfs(const char *path, struct kstatfs *out) {
+  struct fs_file f;
+  int r = vfs_open(path, &f);
+  if (r)
+    return r;
+  r = vfs_fstatfs(&f, out);
+  vfs_close(&f);
+  return r;
 }
 
 int vfs_check_perm(struct fs_file *f, int access_mode) {

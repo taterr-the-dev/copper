@@ -286,6 +286,17 @@ int devfs_close(struct fs_file *f) {
     return 0;
 }
 
+static int devfs_statfs(void *sb, struct kstatfs *out) {
+    (void)sb;
+    out->type = 0x1373;
+    out->bsize = 4096;
+    out->frsize = 4096;
+    out->files = NUM_STATIC_DEV;
+    out->ffree = 0;
+    out->namelen = 255;
+    return 0;
+}
+
 struct fs_ops dev_fs = {
     .name = "devfs",
     .mount = devfs_mount,
@@ -295,4 +306,5 @@ struct fs_ops dev_fs = {
     .write = devfs_write,
     .create = devfs_create,
     .readdir = devfs_readdir,
+    .statfs = devfs_statfs
 };

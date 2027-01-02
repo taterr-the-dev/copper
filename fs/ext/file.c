@@ -122,6 +122,8 @@ int64_t ext_write(struct fs_file *f, const void *buf, size_t len)
     uint8_t in[EXT_INODE_MAX];
     if (ext_read_inode(s, ino, in))
         return -EIO;
+    if ((ext_rd16(in) & EXT_S_IFMT) == EXT_S_IFDIR)
+        return -EISDIR;
 
     if (ext_is_inline(in)) {
         int r = ext_inline_to_block(s, ino, in);
@@ -180,6 +182,33 @@ int64_t ext_write(struct fs_file *f, const void *buf, size_t len)
     if (written == 0 && len > 0)
         return -ENOSPC;
     return written;
+}
+
+int ext_statfs(void *sbp, struct kstatfs *out)
+{
+    struct ext_sb *s = sbp;
+    if (!s || !out)
+        return -EINVAL;
+    uint8_t sb[1024];
+    if (rb(s, 1024, sb, sizeof(sb)))
+        return -EIO;
+    uint64_t bfree = ext_rd32(sb + 0x0C);
+    uint64_t ffree = ext_rd32(sb + 0x10);
+    if (s->incompat & EXT_INCOMPAT_64BIT)
+        bfree |= (uint64_t)ext_rd32(sb + 0x158) << 32;
+    out->type = 0xEF53;
+    out->bsize = s->bs;
+    out->frsize = s->bs;
+    out->blocks = s->blocks;
+    out->bfree = bfree;
+    out->bavail = bfree;
+    out->files = s->inodes;
+    out->ffree = ffree;
+    out->fsid = (uint64_t)ext_rd32(sb + 0x68) |
+                ((uint64_t)ext_rd32(sb + 0x6C) << 32);
+    out->namelen = 255;
+    out->flags = 0;
+    return 0;
 }
 
 int ext_readlink(void *sbp, const char *path, char *buf, size_t bufsz)

@@ -37,5 +37,7 @@ struct fs_ops ext4_fs = {
 	.readlink = ext_readlink,
 	.symlink = ext_symlink,
 	.truncate = ext_truncate,
-  .rename = ext_rename
+  .rename = ext_rename,
+  .link = ext_link,
+  .statfs = ext_statfs
 };
