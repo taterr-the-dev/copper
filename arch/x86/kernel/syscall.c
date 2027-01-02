@@ -144,6 +144,17 @@ struct pipe_buf {
   int write_refs;
 };
 
+#define EFD_SEMAPHORE 1
+#define EFD_CLOEXEC O_CLOEXEC
+#define EFD_NONBLOCK O_NONBLOCK
+#define EVENTFD_COUNT_MAX 0xfffffffffffffffeULL
+
+struct eventfd_ctx {
+  int refs;
+  uint64_t count;
+  int semaphore;
+};
+
 #define USER_SPACE_LIMIT 0x0000800000000000ULL
 static inline bool access_ok(const void *ptr, size_t size) {
   uint64_t addr = (uint64_t)ptr;
@@ -174,6 +185,60 @@ static int64_t resolve_user_at(int dfd, const char *p, int flags,
   if (!p || !access_ok(p, 1))
     return -EFAULT;
   return vfs_resolve_at(dfd, p, flags, out, outsz);
+}
+
+static int64_t eventfd_read_ctx(struct eventfd_ctx *ctx, void *b, size_t n,
+                                int nonblock) {
+  if (n < 8)
+    return -EINVAL;
+  if (!ctx)
+    return -EBADF;
+  if (!access_ok(b, 8))
+    return -EFAULT;
+  for (;;) {
+    if (ctx->count > 0) {
+      uint64_t v;
+      if (ctx->semaphore) {
+        v = 1;
+        ctx->count--;
+      } else {
+        v = ctx->count;
+        ctx->count = 0;
+      }
+      memcpy(b, &v, 8);
+      return 8;
+    }
+    if (nonblock)
+      return -EAGAIN;
+    if (signal_interrupt())
+      return -EINTR;
+    yield();
+  }
+}
+
+static int64_t eventfd_write_ctx(struct eventfd_ctx *ctx, const void *b,
+                                 size_t n, int nonblock) {
+  if (n < 8)
+    return -EINVAL;
+  if (!ctx)
+    return -EBADF;
+  if (!access_ok(b, 8))
+    return -EFAULT;
+  uint64_t add;
+  memcpy(&add, b, 8);
+  if (add == 0xffffffffffffffffULL)
+    return -EINVAL;
+  for (;;) {
+    if (add <= EVENTFD_COUNT_MAX - ctx->count) {
+      ctx->count += add;
+      return 8;
+    }
+    if (nonblock)
+      return -EAGAIN;
+    if (signal_interrupt())
+      return -EINTR;
+    yield();
+  }
 }
 
 static int copy_user_string(const char *src, char *dst, size_t max) {
@@ -506,6 +571,40 @@ static int fd_alloc_from_locked(int minfd) {
 }
 
 static int fd_alloc_locked(void) { return fd_alloc_from_locked(3); }
+
+static int64_t sys_eventfd2(unsigned int initval, int flags) {
+  if (flags & ~(EFD_SEMAPHORE | EFD_CLOEXEC | EFD_NONBLOCK))
+    return -EINVAL;
+  struct eventfd_ctx *ctx = kmalloc(sizeof(*ctx));
+  if (!ctx)
+    return -ENOMEM;
+  memset(ctx, 0, sizeof(*ctx));
+  ctx->refs = 1;
+  ctx->count = initval;
+  ctx->semaphore = (flags & EFD_SEMAPHORE) != 0;
+  int pid = fd_tgid();
+  uint64_t irq;
+  spin_lock_irqsave(fd_lock_of(pid), &irq);
+  int fd = fd_alloc_locked();
+  if (fd < 0) {
+    spin_unlock_irqrestore(fd_lock_of(pid), irq);
+    kfree(ctx);
+    return fd;
+  }
+  struct fdent *e = &fdtables[pid][fd];
+  memset(e, 0, sizeof(*e));
+  e->used = 1;
+  e->flags = O_RDWR | (flags & (EFD_CLOEXEC | EFD_NONBLOCK));
+  e->f.priv = ctx;
+  e->f.mode = 0100600;
+  copy_str(e->path, "/eventfd", 128);
+  spin_unlock_irqrestore(fd_lock_of(pid), irq);
+  return fd;
+}
+
+static int64_t sys_eventfd(unsigned int initval) {
+  return sys_eventfd2(initval, 0);
+}
 
 #define LOCK_SH 1
 #define LOCK_EX 2
@@ -1404,6 +1503,12 @@ static int64_t sys_readfd(int fd, void *b, size_t n) {
     spin_unlock_irqrestore(fd_lock_of(pid), flags);
     return vfs_read(&fdtables[pid][fd].f, b, n);
   }
+  if (strcmp(path, "/eventfd") == 0) {
+    struct eventfd_ctx *ctx = fdtables[pid][fd].f.priv;
+    int nonblock = (fdtables[pid][fd].flags & O_NONBLOCK) != 0;
+    spin_unlock_irqrestore(fd_lock_of(pid), flags);
+    return eventfd_read_ctx(ctx, b, n, nonblock);
+  }
   if (strcmp(path, "/pipe/read") == 0) {
     struct pipe_buf *pb = fdtables[pid][fd].f.priv;
     int nonblock = (fdtables[pid][fd].flags & O_NONBLOCK) != 0;
@@ -1480,6 +1585,12 @@ static int64_t sys_writefd(int fd, const char *b, size_t n) {
     }
 #endif
     copy_str(path, fdtables[pid][fd].path, 128);
+    if (strcmp(path, "/eventfd") == 0) {
+      struct eventfd_ctx *ctx = fdtables[pid][fd].f.priv;
+      int nonblock = (fdtables[pid][fd].flags & O_NONBLOCK) != 0;
+      spin_unlock_irqrestore(fd_lock_of(pid), flags);
+      return eventfd_write_ctx(ctx, b, n, nonblock);
+    }
     if (strcmp(path, "/pipe/write") == 0) {
       struct pipe_buf *pb = fdtables[pid][fd].f.priv;
       int nonblock = (fdtables[pid][fd].flags & O_NONBLOCK) != 0;
@@ -1625,6 +1736,15 @@ void cleanup_process_fds(int pid) {
           pb->write_closed = 1;
       }
     }
+    if (strcmp(e.path, "/eventfd") == 0) {
+      struct eventfd_ctx *ctx = e.f.priv;
+      if (ctx) {
+        ctx->refs--;
+        if (ctx->refs <= 0)
+          kfree(ctx);
+      }
+      e.f.priv = NULL;
+    }
 #ifdef CONFIG_NET
     if (strncmp(e.path, "/net/tcp/", 9) == 0 && e.tcp_pcb >= 0) {
       extern void tcp_close(int);
@@ -1655,6 +1775,15 @@ static void fd_close_entry(int tgid, int fd, struct fdent *e) {
         kfree(pb);
       e->f.priv = NULL;
     }
+  }
+  if (strcmp(e->path, "/eventfd") == 0) {
+    struct eventfd_ctx *ctx = e->f.priv;
+    if (ctx) {
+      ctx->refs--;
+      if (ctx->refs <= 0)
+        kfree(ctx);
+    }
+    e->f.priv = NULL;
   }
 #ifdef CONFIG_NET
   if (strncmp(e->path, "/net/tcp/", 9) == 0 && e->tcp_pcb >= 0) {
@@ -3776,6 +3905,10 @@ static int fd_readable(int fd) {
   if (tty)
     return ((struct tty *)tty)->read_count > 0;
 #endif
+  if (strcmp(path, "/eventfd") == 0) {
+    struct eventfd_ctx *ctx = (struct eventfd_ctx *)pb;
+    return ctx && ctx->count > 0;
+  }
   if (strcmp(path, "/pipe/read") == 0) {
     if (!pb)
       return 1;
@@ -3811,6 +3944,10 @@ static int fd_writable(int fd) {
   if (tty)
     return 1;
 #endif
+  if (strcmp(path, "/eventfd") == 0) {
+    struct eventfd_ctx *ctx = (struct eventfd_ctx *)pb;
+    return ctx && ctx->count < EVENTFD_COUNT_MAX;
+  }
   if (strcmp(path, "/pipe/read") == 0)
     return 0;
   if (strcmp(path, "/pipe/write") == 0) {
@@ -4689,6 +4826,10 @@ static int64_t syscall_dispatch_inner(struct pt_regs *r) {
   }
   case 273:
     return 0;
+  case 284:
+    return sys_eventfd((unsigned int)r->rdi);
+  case 290:
+    return sys_eventfd2((unsigned int)r->rdi, (int)r->rsi);
   case 292:
     return sys_dup2((int)r->rdi, (int)r->rsi);
   case 293: {
